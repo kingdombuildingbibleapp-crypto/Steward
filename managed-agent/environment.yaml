@@ -1,0 +1,11 @@
+# One environment per customer, listing only that customer's site hosts.
+name: steward-customer
+config:
+  type: cloud
+  networking:
+    type: limited
+    allow_package_managers: true
+    allowed_hosts:
+      - api.netlify.com
+      - "*.netlify.app"
+      - example.org          # replace with the customer's custom domains

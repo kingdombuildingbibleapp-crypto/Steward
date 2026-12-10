@@ -1,0 +1,4 @@
+# The customer's credential vault. It holds no secret in this file:
+# the Netlify token is added to it once, through the console or the API.
+type: vault
+display_name: steward-test

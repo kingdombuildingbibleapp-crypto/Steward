@@ -1,0 +1,25 @@
+# One deployment per customer. Your backend fills in the kickoff JSON from the
+# customer's sites and signed permissions, and the vault id holding their Netlify token.
+name: Steward daily check-in
+agent: ./agent.md
+environment_id: ./environment.yaml
+vault_ids: []          # the customer's vlt_... id
+initial_events:
+  - type: user.message
+    content:
+      - type: text
+        text: |
+          Run today's check-in.
+          {"customer": "Example Organization",
+           "timezone": "America/New_York",
+           "grants": {"restore_access": true, "rollback": false, "fix_sites": false, "purchases": false},
+           "sites": [{"name": "Main site", "url": "https://example.org", "netlifyId": "<netlify site id>"}]}
+schedule:
+  type: cron
+  expression: "45 7 * * *"
+  timezone: America/New_York
+budget:
+  type: limit
+  max_list_cost:
+    currency: USD
+    amount: "300"      # $3.00 per run, in cents

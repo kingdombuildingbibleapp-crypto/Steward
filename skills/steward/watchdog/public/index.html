@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Steward Watchdog</title>
+<meta name="robots" content="noindex">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap">
+<style>
+:root{--bg:#F1F3EE;--surface:#fff;--sunk:#E7EBE4;--ink:#18211C;--muted:#5A675F;--line:#D5DCD2;--accent:#24654A;--ok:#2E7A4C;--ok-soft:#DDF0E3;--warn:#9A6212;--warn-soft:#F6EAD3;--bad:#A63A28;--bad-soft:#F6DFD9;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0F1412;--surface:#171E1B;--sunk:#1E2723;--ink:#E4EBE6;--muted:#97A59C;--line:#2A3530;--accent:#6FC29B;--ok:#6FCB8F;--ok-soft:#173726;--warn:#E5B25C;--warn-soft:#3A2C14;--bad:#F08C78;--bad-soft:#3D1F19;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 Inter,system-ui,sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:32px max(16px,env(safe-area-inset-left)) 56px}
+h1{font-size:1.5rem;font-weight:600;margin:0;letter-spacing:-.01em}
+h2{font-size:1rem;font-weight:600;margin:28px 0 10px}
+.muted{color:var(--muted)}
+.head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:18px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:.85rem}
+.pill{font-size:.7rem;font-weight:600;letter-spacing:.05em;text-transform:uppercase;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.ok{background:var(--ok-soft);color:var(--ok)}.warn{background:var(--warn-soft);color:var(--warn)}.down{background:var(--bad-soft);color:var(--bad)}
+.box{background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:560px;font-size:.9rem}
+th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line)}
+th{font-size:.7rem;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);background:var(--sunk)}
+tr:last-child td{border-bottom:0}
+td.n{font:400 .8rem "JetBrains Mono",monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bars{display:flex;gap:3px;align-items:flex-end;height:44px;margin-top:8px}
+.bars span{flex:0 1 10px;min-width:3px;border-radius:2px;background:var(--ok)}
+.bars span.w{background:var(--warn)}.bars span.d{background:var(--bad)}
+.act{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:.9rem}
+.empty{padding:16px;color:var(--muted)}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>Steward Watchdog</h1>
+      <p class="muted">Checks every site hourly, without AI. Turns off accidental login walls when allowed. Everything else waits for Steward.</p>
+    </div>
+    <div class="chips" id="chips"><span class="chip">Loading…</span></div>
+  </div>
+
+  <h2>Last 72 checks</h2>
+  <div class="bars" id="bars" aria-label="Status of recent checks"></div>
+  <p class="muted" style="font-size:.8rem;margin:4px 0 0">Oldest on the left. Green: all sites up. Amber: at least one needs attention. Red: at least one down.</p>
+
+  <h2>Sites</h2>
+  <div class="box"><table><thead><tr><th>Site</th><th>Status</th><th>HTTP</th><th>Response</th><th>Note</th></tr></thead><tbody id="rows"><tr><td colspan="5" class="empty">Waiting for the first check.</td></tr></tbody></table></div>
+
+  <h2>What the watchdog changed</h2>
+  <div id="acts"><p class="empty">Nothing yet. Every change it makes will show here with how to undo it.</p></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;};
+const when=s=>{const d=new Date(s);return isNaN(d)?"":d.toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});};
+fetch("/api/status",{cache:"no-store"}).then(r=>r.json()).then(({latest,history,actions})=>{
+  const c=$("chips");c.replaceChildren();
+  if(!latest){c.append(el("span","chip","No check has run yet"));return;}
+  c.append(el("span","chip","Checked "+when(latest.at)),el("span","chip",`${latest.counts.ok} up · ${latest.counts.warn} attention · ${latest.counts.down} down`),el("span","chip","Mode: "+latest.mode));
+  const b=$("bars");[...history].reverse().forEach(h=>{const s=el("span",h.counts.down?"d":h.counts.warn?"w":"");s.style.height=(h.actions?100:70)+"%";s.title=when(h.at);b.append(s);});
+  const tb=$("rows");tb.replaceChildren();
+  const o={down:0,warn:1,ok:2};
+  [...latest.results].sort((a,b)=>o[a.status]-o[b.status]||a.name.localeCompare(b.name)).forEach(r=>{
+    const tr=el("tr");const td=el("td");
+    if(typeof r.url==="string"&&r.url.startsWith("https://")){const a=el("a",null,r.name);a.href=r.url;a.target="_blank";a.rel="noopener";td.append(a);}else td.textContent=r.name;
+    const st=el("td");st.append(el("span","pill "+r.status,r.status==="ok"?"Up":r.status==="warn"?"Attention":"Down"));
+    tr.append(td,st,el("td","n",String(r.code||"—")),el("td","n",r.ms+" ms"),el("td","muted",r.note));tb.append(tr);});
+  if(actions.length){const a=$("acts");a.replaceChildren();actions.slice(0,20).forEach(x=>{const d=el("div","act");d.append(el("strong",null,x.site+" · "+when(x.at)),el("div",null,x.what),el("div","muted",x.verified),el("div","muted","Undo: "+x.undo));a.append(d);});}
+}).catch(()=>{$("chips").replaceChildren(el("span","chip","Couldn't load the status. Try again shortly."));});
+</script>
+</body>
+</html>
