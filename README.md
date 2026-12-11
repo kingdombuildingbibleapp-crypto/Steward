@@ -47,6 +47,17 @@ Then open Claude Code on the web and say: **Set up Steward.**
 | **Watchdog** | An hourly checker deployed to your own Netlify account. No AI, so it keeps working between check-ins. |
 | **Signed authorization** | You choose, permission by permission, what Steward may do alone. Everything starts switched off. |
 
+## Data and services
+
+| Service | Used by | What is sent |
+|---|---|---|
+| steward-connect.netlify.app (the Steward connector) | Connector | Your messages to Steward, your Steward settings, tasks, permissions and website addresses. Kept in your Agent Steward account until you delete it. |
+| api.anthropic.com | Steward's servers | Your messages, to generate Steward's replies. |
+| api.netlify.com | Skill | Your own Netlify sites' settings and deploys, using your own Netlify sign-in. |
+| github.com (this repository's `full` branch) | Skill | Nothing sent; setup downloads the console page and watchdog from here. |
+
+Steward does not sell your data or use it for advertising. Delete your account and its data any time at [agent-steward.com](https://agent-steward.com). Details: [PRIVACY.md](PRIVACY.md).
+
 ## Safety
 
 - Steward acts only within the permissions you sign, and you can revoke them at any time.
