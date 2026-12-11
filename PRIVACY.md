@@ -60,4 +60,4 @@ If this policy changes, the new version will be published here with a new date.
 
 ## Contact
 
-Questions about privacy: open an issue at https://github.com/kingdombuildingbibleapp-crypto/steward/issues
+Questions about privacy: email support@agent-steward.com, or open an issue at https://github.com/kingdombuildingbibleapp-crypto/Steward/issues

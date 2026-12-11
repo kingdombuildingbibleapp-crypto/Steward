@@ -18,7 +18,7 @@ Your own personal assistant, built with Claude. You choose his name, personality
 
 **The Steward skill.** Say **"Set up Steward"** in Claude Code and he sets up website care himself: connects your host, finds your sites, builds your private console, schedules a daily check-in, runs the first one, and offers an hourly watchdog on your own host.
 
-Need an account? Create one at [agent-steward.com](https://agent-steward.com).
+Need an account? Create one at [agent-steward.com](https://agent-steward.com). Need help? Email support@agent-steward.com.
 
 ## Install
 
