@@ -1,7 +1,7 @@
 {
   "name": "agent-steward",
   "version": "1.0.2",
-  "description": "Claude as a steward for your websites. Say \"Set up Steward\" and it builds your private console, schedules daily check-ins, deploys an hourly watchdog, and fixes what you authorize, proving every fix on the live site.",
+  "description": "Steward is a personal assistant built with Claude that you shape and give permission to: his name, voice and personality are yours to choose, and he does only what you sign off on. In Claude Code he sets himself up in one sentence and looks after your websites: daily check-ins, an hourly watchdog, and fixes proven on the live site.",
   "author": {
     "name": "Arron Pinkney",
     "url": "https://agent-steward.com"
@@ -9,11 +9,14 @@
   "homepage": "https://agent-steward.com",
   "license": "MIT",
   "keywords": [
+    "assistant",
+    "personal assistant",
+    "permissions",
+    "customizable",
     "websites",
     "monitoring",
     "netlify",
-    "operations",
-    "autonomous",
+    "automation",
     "steward"
   ],
   "repository": "https://github.com/kingdombuildingbibleapp-crypto/Steward",
