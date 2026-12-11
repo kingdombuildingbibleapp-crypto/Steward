@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/steward-icon-512.png" width="96" alt="Steward logo"></p>
+<p align="center"><img src=".claude-plugin/icon.png" width="96" alt="Steward logo"></p>
 
 # Steward
 
@@ -8,7 +8,6 @@ Claude as a steward for your websites. Steward checks your sites on a schedule, 
 
 Say **"Set up Steward"** and it sets itself up: it connects your host, finds your sites, builds your private console, schedules a daily check-in, runs the first one, and offers an hourly watchdog that runs on your own host without AI.
 
-![Steward console](assets/screenshots/console-authorization.png)
 
 ## Install
 
@@ -19,11 +18,11 @@ Requires a Claude plan that includes Claude Code (Pro or higher).
 **In Claude Code:**
 
 ```bash
-claude plugin marketplace add kingdombuildingbibleapp-crypto/steward
+claude plugin marketplace add kingdombuildingbibleapp-crypto/Steward
 ```
 
 ```bash
-claude plugin install steward@steward-plugins
+claude plugin install agent-steward@agent-steward-plugins
 ```
 
 Then open Claude Code on the web and say: **Set up Steward.**
@@ -53,9 +52,9 @@ Automatic fixes support Netlify today. Sites on other hosts are monitored and re
 .claude-plugin/marketplace.json   marketplace listing for this repo
 .claude-plugin/icon.png           listing icon
 skills/steward/SKILL.md           setup procedure and playbook
-skills/steward/console/           the console page
-skills/steward/watchdog/          the hourly watchdog site
 ```
+
+The console page and the watchdog site are on the `full` branch; setup fetches them.
 
 ## License
 

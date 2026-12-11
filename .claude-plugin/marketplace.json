@@ -1,12 +1,12 @@
 {
-  "name": "steward-plugins",
+  "name": "agent-steward-plugins",
   "owner": {
     "name": "Arron Pinkney",
     "url": "https://agent-steward.com"
   },
   "plugins": [
     {
-      "name": "steward",
+      "name": "agent-steward",
       "source": "./",
       "description": "Claude as a steward for your websites: setup in one sentence, daily check-ins, an hourly watchdog, signed permissions."
     }

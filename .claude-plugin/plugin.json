@@ -1,13 +1,12 @@
 {
-  "name": "steward",
-  "displayName": "Steward",
-  "version": "1.0.1",
+  "name": "agent-steward",
+  "version": "1.0.2",
   "description": "Claude as a steward for your websites. Say \"Set up Steward\" and it builds your private console, schedules daily check-ins, deploys an hourly watchdog, and fixes what you authorize, proving every fix on the live site.",
   "author": {
     "name": "Arron Pinkney",
     "url": "https://agent-steward.com"
   },
-  "homepage": "https://get-steward.netlify.app",
+  "homepage": "https://agent-steward.com",
   "license": "MIT",
   "keywords": [
     "websites",
@@ -18,8 +17,6 @@
     "steward"
   ],
   "icon": ".claude-plugin/icon.png",
-  "repository": "https://github.com/kingdombuildingbibleapp-crypto/steward",
-  "documentationUrl": "https://github.com/kingdombuildingbibleapp-crypto/steward#readme",
-  "supportUrl": "https://github.com/kingdombuildingbibleapp-crypto/steward/issues",
-  "privacyPolicyUrl": "https://github.com/kingdombuildingbibleapp-crypto/steward/blob/main/PRIVACY.md"
+  "repository": "https://github.com/kingdombuildingbibleapp-crypto/Steward",
+  "privacyPolicyUrl": "https://github.com/kingdombuildingbibleapp-crypto/Steward/blob/main/PRIVACY.md"
 }
