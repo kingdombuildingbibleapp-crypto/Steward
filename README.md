@@ -1,17 +1,30 @@
 # Steward
 
-Claude as a steward for your websites. Steward checks your sites on a schedule, fixes what you authorize, proves every fix on the live site, and keeps its promises on the record.
+Your own personal assistant, built with Claude. You choose his name, personality and rules, and you sign exactly what he may do on his own. Everything else waits for your OK.
 
-**Built with Claude.** Steward runs on Claude by Anthropic. Also available as a personal assistant at [agent-steward.com](https://agent-steward.com) and on the [App Store](https://apps.apple.com/us/app/agent-steward/id6842698870).
+**Built with Claude.** Steward runs on Claude by Anthropic. Use him on the web at [agent-steward.com](https://agent-steward.com), on the [iPhone app](https://apps.apple.com/us/app/agent-steward/id6842698870), and now inside Claude.
 
-Say **"Set up Steward"** and it sets itself up: it connects your host, finds your sites, builds your private console, schedules a daily check-in, runs the first one, and offers an hourly watchdog that runs on your own host without AI.
+## What this plugin adds
 
+**The Steward connector.** Sign in with your Agent Steward account and Claude can talk to your own Steward:
+
+| Tool | What it does |
+|---|---|
+| Ask Steward | Talk to him in his own name and personality. He handles your calendar and email (once connected), research, errands, bigger projects and your websites, within your permissions. |
+| Customize Steward | Change his name, personality style, what he calls you, how he responds, what he knows about you, and his standing rules. |
+| Permissions | See and change what he may do on his own, and his spending limit. |
+| Tasks | Give him tasks now or at a set time, list them, remove them. |
+| Websites and usage | Add sites for him to look after; see your plan's usage. |
+
+**The Steward skill.** Say **"Set up Steward"** in Claude Code and he sets up website care himself: connects your host, finds your sites, builds your private console, schedules a daily check-in, runs the first one, and offers an hourly watchdog on your own host.
+
+Need an account? Create one at [agent-steward.com](https://agent-steward.com).
 
 ## Install
 
-Requires a Claude plan that includes Claude Code (Pro or higher).
+The connector works anywhere Claude supports plugins. The website setup skill needs Claude Code on the web (Pro or higher).
 
-**In claude.ai** (also works in Claude Code on the web): Customize, Plugins, Add, then add this marketplace (`kingdombuildingbibleapp-crypto/steward`) or upload the plugin zip from the Releases page.
+**In claude.ai** (also works in Claude Code on the web): Customize, Plugins, Add, then add this marketplace (`kingdombuildingbibleapp-crypto/Steward`) or upload the plugin zip from the Releases page.
 
 **In Claude Code:**
 

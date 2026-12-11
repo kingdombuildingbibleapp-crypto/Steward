@@ -1,7 +1,7 @@
 {
   "name": "agent-steward",
-  "version": "1.0.2",
-  "description": "Steward is a personal assistant built with Claude that you shape and give permission to: his name, voice and personality are yours to choose, and he does only what you sign off on. In Claude Code he sets himself up in one sentence and looks after your websites: daily check-ins, an hourly watchdog, and fixes proven on the live site.",
+  "version": "1.1.0",
+  "description": "Your own personal assistant, built with Claude. You choose his name, personality and rules, and sign exactly what he may do on his own. Connect your Steward account and talk to him from Claude: he handles your calendar and email, errands, research and bigger projects, and looks after your websites, asking before anything public, paid or hard to undo.",
   "author": {
     "name": "Arron Pinkney",
     "url": "https://agent-steward.com"
@@ -13,9 +13,10 @@
     "personal assistant",
     "permissions",
     "customizable",
+    "calendar",
+    "email",
+    "errands",
     "websites",
-    "monitoring",
-    "netlify",
     "automation",
     "steward"
   ],

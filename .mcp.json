@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agent-steward": {
+      "type": "http",
+      "url": "https://steward-connect.netlify.app/mcp"
+    }
+  }
+}

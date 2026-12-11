@@ -8,7 +8,7 @@
     {
       "name": "agent-steward",
       "source": "./",
-      "description": "Claude as a steward for your websites: setup in one sentence, daily check-ins, an hourly watchdog, signed permissions."
+      "description": "Your own personal assistant, built with Claude: customizable, permission-based, on web, iPhone and in Claude."
     }
   ],
   "description": "Steward: Claude as a steward for your websites."
