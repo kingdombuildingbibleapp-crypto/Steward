@@ -16,7 +16,6 @@
     "autonomous",
     "steward"
   ],
-  "icon": ".claude-plugin/icon.png",
   "repository": "https://github.com/kingdombuildingbibleapp-crypto/Steward",
   "privacyPolicyUrl": "https://github.com/kingdombuildingbibleapp-crypto/Steward/blob/main/PRIVACY.md"
 }
