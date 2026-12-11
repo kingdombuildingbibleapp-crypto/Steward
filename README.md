@@ -1,5 +1,3 @@
-<p align="center"><img src=".claude-plugin/icon.png" width="96" alt="Steward logo"></p>
-
 # Steward
 
 Claude as a steward for your websites. Steward checks your sites on a schedule, fixes what you authorize, proves every fix on the live site, and keeps its promises on the record.
@@ -50,7 +48,6 @@ Automatic fixes support Netlify today. Sites on other hosts are monitored and re
 ```
 .claude-plugin/plugin.json        plugin manifest
 .claude-plugin/marketplace.json   marketplace listing for this repo
-.claude-plugin/icon.png           listing icon
 skills/steward/SKILL.md           setup procedure and playbook
 ```
 
