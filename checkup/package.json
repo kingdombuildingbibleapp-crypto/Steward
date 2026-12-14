@@ -1,0 +1,9 @@
+{
+  "name": "steward-checkup",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.20.0",
+    "@netlify/blobs": "11.1.13"
+  }
+}

@@ -1,0 +1,6 @@
+# The worker's credential vault. This file holds no secrets: add the two credentials once,
+# through the Console or the API (shapes in README.md).
+#   STEWARD_RUNNER_KEY  -> steward-connect.netlify.app, request body only
+#   NETLIFY_TOKEN       -> api.netlify.com, request header only
+type: vault
+display_name: steward-worker

@@ -1,0 +1,9 @@
+# Steward checkup: its own small Netlify site, separate from steward-connect.
+# Deploy it as a new site named "steward-checkup" so the app's URL matches:
+#   https://steward-checkup.netlify.app/.netlify/functions/start-checkup
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"

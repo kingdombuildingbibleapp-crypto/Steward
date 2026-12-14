@@ -1,0 +1,9 @@
+# Environment for the Steward worker (checkups).
+# Unrestricted networking so web search and web fetch can reach any site a research job needs.
+# The two secrets in the vault stay locked to their own hosts (see vault.yaml), so they are only
+# ever sent to steward-connect.netlify.app and api.netlify.com.
+name: steward-worker
+config:
+  type: cloud
+  networking:
+    type: unrestricted
