@@ -15,6 +15,15 @@ tools:
         enabled: true
       - name: web_fetch
         enabled: true
+skills:
+  - type: anthropic
+    skill_id: pdf
+  - type: anthropic
+    skill_id: docx
+  - type: anthropic
+    skill_id: xlsx
+  - type: anthropic
+    skill_id: pptx
 metadata:
   product: steward
   role: worker
