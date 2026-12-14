@@ -1,0 +1,9 @@
+# Steward's all-in-one chat: its own small Netlify site, separate from steward-connect.
+# Deploy it as a new site named "steward-agent" so the app's URL matches:
+#   https://steward-agent.netlify.app/.netlify/functions/agent-chat
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"

@@ -1,0 +1,10 @@
+# The owner's vault: logins for the outside services only the owner's chats can use.
+# This file holds no secrets. Add each credential once in the Console (or the API); README.md has the shapes.
+#   monday.com    MCP  https://mcp.monday.com/mcp
+#   Hugging Face  MCP  https://huggingface.co/mcp     (static bearer: a Hugging Face access token)
+#   Speko         MCP  https://mcp.speko.ai/mcp
+#   TAVILY_API_KEY  environment variable -> api.tavily.com, request header only
+#   NETLIFY_TOKEN   environment variable -> api.netlify.com, request header only
+# Customers' chats never get this vault.
+type: vault
+display_name: steward-owner

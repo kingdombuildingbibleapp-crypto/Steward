@@ -1,0 +1,8 @@
+# Steward's chat computer: one private cloud sandbox per conversation.
+# Unrestricted networking so web search, web fetch and the person's own downloads work.
+# Secrets stay safe anyway: vault credentials are only ever sent to their own hosts.
+name: steward-assistant
+config:
+  type: cloud
+  networking:
+    type: unrestricted

@@ -1,0 +1,344 @@
+// Steward's all-in-one chat: every message goes to a Claude Managed Agents session running the
+// Steward agent (managed-agent/assistant/agent.md), with a private computer, web search and fetch,
+// file skills, a memory folder per person, and (owner only) the owner's connected services and repos.
+//
+// Its own Netlify site, separate from steward-connect: the login and queue code are not touched.
+// It only *reads* steward-connect's `me` action to find out who is signed in.
+//
+// It speaks the same protocol as steward-ask, so the app only changes its URL:
+//   POST {q, token, chat?, name?, persona?, lang?, tz?, rules?, context?, attachments?}
+//        -> {job} while Steward works, {reply} for an instant answer, or {auth:false}
+//   POST {poll: job, token} -> {done:false} or {done:true, reply}
+//
+// Outside services: the owner's connected apps (monday.com, Hugging Face, Speko) are set to
+// "always ask". When Steward wants to use one, the chat shows what he wants to do, and the
+// person answers "allow" or "deny" in the chat. The agent is also told to ask before any outside
+// service, paid API or sign-up, and never to pay for anything.
+//
+// Spending caps: each person has a monthly allowance by plan (PLAN_CAPS_CENTS). Every session's
+// budget is kept at "spent so far + what's left this month", so Claude's own servers stop the
+// work at the cap; and no new message is accepted once the month's allowance is used.
+//
+// Environment variables (Netlify site settings, never in the app):
+//   ANTHROPIC_API_KEY           Claude API key (Claude Console)
+//   STEWARD_AGENT_ID            agent_... from `ant apply managed-agent/assistant/agent.md`
+//   STEWARD_ENVIRONMENT_ID      env_...   from `ant apply managed-agent/assistant/environment.yaml`
+//   OWNER_EMAIL                 the owner's Steward sign-in email
+//   STEWARD_OWNER_VAULT_ID      optional vlt_... (owner's connectors, Tavily and Netlify keys)
+//   GITHUB_TOKEN                optional: mounts the owner's repos in the owner's chats
+//   PLAN_CAPS_CENTS             optional JSON, monthly cap per plan in US cents,
+//                               default {"owner":5000,"default":300} ($50 owner, $3 everyone else)
+import Anthropic from "@anthropic-ai/sdk";
+import { getStore } from "@netlify/blobs";
+import { createHash, randomUUID } from "node:crypto";
+
+const AUTH_URL = "https://steward-connect.netlify.app/.netlify/functions/auth";
+const GH_OWNER = "kingdombuildingbibleapp-crypto";
+const REPOS = [
+  { name: "options-day-trader", branch: "claude/pensive-feynman-66wblb" },
+  { name: "kingdom-building-study-bible" },
+  { name: "the-book-of-elyon" },
+  { name: "healthme" },
+  { name: "Steward", branch: "full" },
+  { name: "steward-ios" },
+  { name: "restored-thoughts" },
+];
+
+// Connected services for the owner's chats. Each call to them waits for the owner's "allow".
+const OWNER_MCP = [
+  { name: "monday", label: "monday.com", url: "https://mcp.monday.com/mcp" },
+  { name: "huggingface", label: "Hugging Face", url: "https://huggingface.co/mcp" },
+  { name: "speko", label: "Speko (calls, transcription, voice)", url: "https://mcp.speko.ai/mcp" },
+];
+const AGENT_TOOLSET = {
+  type: "agent_toolset_20260401",
+  default_config: { enabled: true, permission_policy: { type: "auto" } },
+  configs: [{ name: "web_search", enabled: true }, { name: "web_fetch", enabled: true }],
+};
+
+const OWNER_NOTE = `This person is Steward's owner. They have extra tools:
+- Connected apps: ${OWNER_MCP.map((m) => m.label).join(", ")}. Each action in them shows the owner a permission prompt; ask in chat first anyway, as your instructions say.
+- Tavily web research: POST https://api.tavily.com/search (or /extract, /crawl) with header "Authorization: Bearer $TAVILY_API_KEY". The key is filled in after the request leaves your computer; never print it. Tavily bills the owner's Tavily account, so ask before heavy use.
+- Netlify: https://api.netlify.com/api/v1 with header "Authorization: Bearer $NETLIFY_TOKEN" (same rule: never print it). Read freely; ask before changing or deploying anything.
+- Their code: their GitHub repositories may be mounted under /workspace/<repo> (${REPOS.map((r) => r.name).join(", ")}). Push only when they ask, and only to a new branch named steward/<short-topic>.
+- Big queued jobs still go to the separate checkup; you can tell them to tap Run checkup in Settings.`;
+
+const env = (k) => (process.env[k] || "").trim();
+const json = (body, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const userKey = (email) => createHash("sha256").update(email).digest("hex").slice(0, 32);
+const month = () => new Date().toISOString().slice(0, 7);
+const cents = (usage) => Number(usage?.list_cost?.amount || 0);
+
+async function whoIs(token) {
+  if (!token) return null;
+  try {
+    const r = await fetch(AUTH_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "me", token }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const d = await r.json();
+    const email = String(d?.user?.email || "").toLowerCase();
+    if (d?.ok !== true || !email) return null;
+    const isOwner = email === env("OWNER_EMAIL").toLowerCase();
+    return { email, name: String(d.user.name || ""), plan: isOwner ? "owner" : String(d.user.plan || "default"), isOwner };
+  } catch {
+    return null;
+  }
+}
+
+function capFor(plan) {
+  let caps = { owner: 5000, default: 300 };
+  try { if (env("PLAN_CAPS_CENTS")) caps = { ...caps, ...JSON.parse(env("PLAN_CAPS_CENTS")) }; } catch {}
+  return Number(caps[plan] ?? caps.default) || 0;
+}
+
+// Monthly spend: for each session, its cost when first seen this month (base) and its latest cost.
+async function spendRecord(store, who) {
+  const key = `spend/${userKey(who.email)}/${month()}`;
+  const rec = (await store.get(key, { type: "json" })) || { sessions: {} };
+  const spent = () => Object.values(rec.sessions).reduce((t, s) => t + Math.max(0, s.last - s.base), 0);
+  const note = (id, cost) => {
+    const s = rec.sessions[id] || (rec.sessions[id] = { base: cost, last: cost });
+    s.last = Math.max(s.last, cost);
+  };
+  const save = () => store.setJSON(key, rec);
+  return { spent, note, save };
+}
+
+function settingsNote(b, who) {
+  const lines = [];
+  const name = String(b.name || "").trim();
+  if (name) lines.push(`The person calls you "${name}"; answer to that name.`);
+  if (who.name) lines.push(`Their name: ${who.name}.`);
+  if (b.persona) lines.push(`How to sound: ${String(b.persona).slice(0, 1500)}`);
+  if (b.lang) lines.push(`Reply in this language: ${b.lang}.`);
+  if (b.tz) lines.push(`Their time zone: ${b.tz}.`);
+  if (Array.isArray(b.rules) && b.rules.length)
+    lines.push("Their rules:\n" + b.rules.slice(0, 50).map((r) => `- ${r.effect === "deny" ? "Never" : "Always"}: ${String(r.text).slice(0, 300)}`).join("\n"));
+  if (b.context) lines.push(`About them and their world:\n${String(b.context).slice(0, 6000)}`);
+  return lines.join("\n");
+}
+
+function messageContent(b) {
+  const content = [];
+  for (const a of Array.isArray(b.attachments) ? b.attachments.slice(0, 5) : []) {
+    if (a?.type === "image" && typeof a.data === "string" && /^image\/(jpeg|png|gif|webp)$/.test(a.media_type || ""))
+      content.push({ type: "image", source: { type: "base64", media_type: a.media_type, data: a.data } });
+  }
+  content.push({ type: "text", text: String(b.q).slice(0, 20000) });
+  return content;
+}
+
+async function startSession(client, store, who, remaining) {
+  const users = getStore("users");
+  const ukey = userKey(who.email);
+  let user = (await users.get(ukey, { type: "json" })) || {};
+  if (!user.memory) {
+    const ms = await client.beta.memoryStores.create({
+      name: "steward-memory",
+      description: "What Steward knows about this person: preferences, people, projects, follow-ups.",
+      metadata: { steward_user: ukey },
+    });
+    user = { ...user, memory: ms.id };
+    await users.setJSON(ukey, user);
+  }
+  const resources = [{
+    type: "memory_store",
+    memory_store_id: user.memory,
+    access: "read_write",
+    instructions: "Your notes about this person. Read before starting a task; update when you learn something worth keeping.",
+  }];
+  const params = {
+    agent: env("STEWARD_AGENT_ID"),
+    environment_id: env("STEWARD_ENVIRONMENT_ID"),
+    async_tools: { type: "enabled" },
+    title: `Steward chat (${who.isOwner ? "owner" : ukey.slice(0, 8)})`,
+    metadata: { steward_user: ukey },
+    budget: { type: "limit", max_list_cost: { currency: "USD", amount: String(Math.max(1, remaining)) } },
+    resources,
+  };
+  if (who.isOwner) {
+    params.agent = {
+      type: "agent_with_overrides",
+      id: env("STEWARD_AGENT_ID"),
+      mcp_servers: OWNER_MCP.map((m) => ({ type: "url", name: m.name, url: m.url })),
+      tools: [AGENT_TOOLSET, ...OWNER_MCP.map((m) => ({
+        type: "mcp_toolset",
+        mcp_server_name: m.name,
+        default_config: { enabled: true, permission_policy: { type: "always_ask" } },
+      }))],
+    };
+    if (env("STEWARD_OWNER_VAULT_ID")) params.vault_ids = [env("STEWARD_OWNER_VAULT_ID")];
+    if (env("GITHUB_TOKEN")) {
+      resources.push(...REPOS.map((r) => ({
+        type: "github_repository",
+        url: `https://github.com/${GH_OWNER}/${r.name}`,
+        mount_path: `/workspace/${r.name}`,
+        authorization_token: env("GITHUB_TOKEN"),
+        ...(r.branch ? { checkout: { type: "branch", name: r.branch } } : {}),
+      })));
+    }
+  }
+  return client.beta.sessions.create(params);
+}
+
+// Pending "may I use this service?" questions in a session: asks with no answer yet.
+async function pendingAsks(client, sessionId, since) {
+  const asks = new Map();
+  const answered = new Set();
+  for await (const e of client.beta.sessions.events.list(sessionId, { "created_at[gte]": since })) {
+    if ((e.type === "agent.mcp_tool_use" || e.type === "agent.tool_use") && e.evaluated_permission === "ask") asks.set(e.id, e);
+    if (e.type === "user.tool_confirmation") answered.add(e.tool_use_id);
+  }
+  return [...asks.values()].filter((e) => !answered.has(e.id));
+}
+
+function describeAsks(asks) {
+  const label = (e) => OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name || "a tool";
+  const lines = asks.map((e) => {
+    const input = JSON.stringify(e.input || {});
+    return `- **${label(e)}**: \`${e.name}\`${input.length > 2 ? ` with ${input.length > 400 ? input.slice(0, 400) + "…" : input}` : ""}`;
+  });
+  return `Before I go on, I need your permission to use an outside service:\n${lines.join("\n")}\n\nReply **allow** to let me, or **deny** to stop.`;
+}
+
+async function handleAsk(b, who) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore("agent-chat");
+  const chatKey = `chat/${userKey(who.email)}/${createHash("sha256").update(String(b.chat || "default")).digest("hex").slice(0, 24)}`;
+  let chat = await store.get(chatKey, { type: "json" });
+  const spend = await spendRecord(store, who);
+  const cap = capFor(who.plan);
+
+  // Bring the month's spend up to date with this chat's session before deciding anything.
+  let session = null;
+  if (chat?.session) {
+    try {
+      session = await client.beta.sessions.retrieve(chat.session);
+      if (session.status === "terminated" || session.archived_at) session = null;
+      else spend.note(session.id, cents(session.usage));
+    } catch { session = null; }
+  }
+  const remaining = cap - spend.spent();
+  if (remaining <= 0) {
+    await spend.save();
+    return json({ reply: "You've used this month's Steward allowance, so I can't take on new work until next month. (Plan limits keep costs predictable.)" });
+  }
+
+  const started = new Date(Date.now() - 2000).toISOString();
+  const events = [];
+
+  if (session) {
+    // Keep the hard cap at "spent so far + what's left this month".
+    const target = cents(session.usage) + remaining;
+    if (Number(session.budget?.max_list_cost?.amount) !== target) {
+      await client.beta.sessions.update(session.id, { budget: { type: "limit", max_list_cost: { currency: "USD", amount: String(target) } } });
+    }
+    // Answer any open permission question from the reply.
+    const open = await pendingAsks(client, session.id, chat.askedSince || chat.started || started);
+    if (open.length) {
+      const said = String(b.q).trim().toLowerCase();
+      const allow = /^(allow|yes|yeah|yep|ok|okay|sure|go ahead|approve|do it|y)\b/.test(said);
+      for (const e of open) {
+        events.push(allow
+          ? { type: "user.tool_confirmation", tool_use_id: e.id, result: "allow" }
+          : { type: "user.tool_confirmation", tool_use_id: e.id, result: "deny", deny_message: "The person did not allow this." });
+      }
+      const plainAnswer = /^(allow|yes|yeah|yep|ok|okay|sure|go ahead|approve|do it|y|deny|no|nope|stop|don't|dont|n)\W*$/.test(said);
+      if (!plainAnswer) events.push({ type: "user.message", content: messageContent(b) });
+    }
+  } else {
+    session = await startSession(client, store, who, remaining);
+    spend.note(session.id, 0);
+    chat = { session: session.id, started };
+  }
+
+  const note = [settingsNote(b, who), who.isOwner ? OWNER_NOTE : ""].filter(Boolean).join("\n\n");
+  const noteHash = createHash("sha256").update(note).digest("hex");
+  if (!events.length) {
+    if (note && chat.noteHash !== noteHash) events.push({ type: "system.message", content: [{ type: "text", text: note }] });
+    events.unshift({ type: "user.message", content: messageContent(b) });
+    // A system.message must follow a user.message in the same request.
+  }
+  const sent = await client.beta.sessions.events.send(session.id, { events });
+  if (events.some((e) => e.type === "system.message")) chat.noteHash = noteHash;
+
+  const job = randomUUID();
+  const sentIds = (sent?.data || []).map((e) => e.id).filter(Boolean);
+  await store.setJSON(`job/${job}`, { email: who.email, session: session.id, chatKey, since: started, sent: sentIds });
+  await store.setJSON(chatKey, chat);
+  await spend.save();
+  return json({ job });
+}
+
+async function handlePoll(b, who) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore("agent-chat");
+  const job = await store.get(`job/${String(b.poll).replace(/[^0-9a-f-]/gi, "")}`, { type: "json" });
+  if (!job || job.email !== who.email) return json({ done: true, reply: "I couldn't find that conversation turn." });
+
+  const session = await client.beta.sessions.retrieve(job.session);
+  const texts = [];
+  let idle = null;
+  let failed = false;
+  // Only what happened after our own message was taken up counts (an older idle must not end the turn).
+  const sent = new Set(job.sent || []);
+  let ours = sent.size === 0;
+  for await (const e of client.beta.sessions.events.list(job.session, { "created_at[gte]": job.since })) {
+    if (sent.has(e.id)) ours = true;
+    if (!ours) continue;
+    if (e.type === "agent.message") texts.push((e.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
+    if (e.type === "session.status_idle") idle = e;
+    if (e.type === "session.status_terminated") failed = true;
+  }
+
+  const spend = await spendRecord(store, who);
+  spend.note(session.id, cents(session.usage));
+  await spend.save();
+
+  const stop = idle?.stop_reason?.type;
+  if (!failed && (session.status === "running" || session.status === "rescheduling" || !ours || !idle)) return json({ done: false });
+  if (session.status === "idle" && stop === "requires_action") {
+    const open = await pendingAsks(client, job.session, job.since);
+    if (open.length) {
+      const chat = (await store.get(job.chatKey, { type: "json" })) || {};
+      chat.askedSince = job.since;
+      await store.setJSON(job.chatKey, chat);
+      const before = texts.filter(Boolean).join("\n\n");
+      return json({ done: true, reply: (before ? before + "\n\n" : "") + describeAsks(open) });
+    }
+    return json({ done: false });
+  }
+
+  let reply = texts.filter(Boolean).join("\n\n").trim();
+  if (stop === "budget_reached")
+    reply = (reply ? reply + "\n\n" : "") + "I stopped here because this month's Steward allowance is used up.";
+  if (failed || session.status === "terminated")
+    reply = (reply ? reply + "\n\n" : "") + "Something went wrong on my side and this conversation ended. Start a new chat and ask me again.";
+  return json({ done: true, reply: reply || "Done." });
+}
+
+export default async (req) => {
+  if (req.method !== "POST") return json({ error: "Use POST." }, 405);
+  const missing = ["ANTHROPIC_API_KEY", "STEWARD_AGENT_ID", "STEWARD_ENVIRONMENT_ID", "OWNER_EMAIL"].filter((k) => !env(k));
+  if (missing.length) return json({ reply: `Steward's agent isn't set up yet (missing ${missing.join(", ")}).` });
+
+  let b = {};
+  try { b = await req.json(); } catch {}
+  const who = await whoIs(String(b.token || ""));
+  if (!who) return json({ auth: false });
+
+  try {
+    if (b.poll) return await handlePoll(b, who);
+    if (typeof b.q === "string" && b.q.trim()) return await handleAsk(b, who);
+    return json({ reply: "Okay." });
+  } catch (err) {
+    const status = err instanceof Anthropic.APIError ? ` (${err.status})` : "";
+    console.error("agent-chat error", err);
+    if (b.poll) return json({ done: true, reply: `I hit a problem reaching my workspace${status}. Please try again.` });
+    return json({ reply: `I hit a problem reaching my workspace${status}. Please try again.` });
+  }
+};
