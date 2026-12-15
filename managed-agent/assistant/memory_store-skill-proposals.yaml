@@ -1,0 +1,6 @@
+# Where the weekly skill scout leaves skill proposals for the owner.
+# Owner chats mount it at /mnt/memory/steward-skill-proposals/. Put its memstore_... id in the
+# steward-agent site's STEWARD_SKILL_PROPOSALS_STORE_ID setting.
+type: memory_store
+name: steward-skill-proposals
+description: Skills Steward's weekly scout found for the owner, waiting for the owner's decision.
