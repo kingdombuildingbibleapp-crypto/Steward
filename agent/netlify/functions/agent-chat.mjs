@@ -31,7 +31,7 @@
 //                               default {"owner":5000,"default":300} ($50 owner, $3 everyone else)
 import Anthropic, { toFile } from "@anthropic-ai/sdk";
 import { getStore } from "@netlify/blobs";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 const AUTH_URL = "https://steward-connect.netlify.app/.netlify/functions/auth";
 const GH_OWNER = "kingdombuildingbibleapp-crypto";
@@ -51,9 +51,19 @@ const ALL_OWNER_MCP = [
   { name: "huggingface", label: "Hugging Face", url: "https://huggingface.co/mcp" },
   { name: "speko", label: "Speko (calls, transcription, voice)", url: "https://mcp.speko.ai/mcp" },
 ];
-// Only services whose login is in the owner's vault: list them in OWNER_MCP_SERVERS (e.g. "monday,huggingface").
-// Connecting to a service with no login slows every turn and does nothing.
-const OWNER_MCP = ALL_OWNER_MCP.filter((m) => (process.env.OWNER_MCP_SERVERS || "").split(",").map((s) => s.trim()).includes(m.name));
+// Keys kept in the owner's vault as environment variables (filled in only on requests to their own hosts).
+const OWNER_KEYS = {
+  tavily: { label: "Tavily (web research)", secret: "TAVILY_API_KEY", hosts: ["api.tavily.com"] },
+  netlify: { label: "Netlify", secret: "NETLIFY_TOKEN", hosts: ["api.netlify.com"] },
+};
+// Only services whose login is in the owner's vault are connected (saved from /connect.html, or listed
+// in OWNER_MCP_SERVERS). Connecting to a service with no login slows every turn and does nothing.
+async function ownerServices(store) {
+  const saved = (await store.get("owner-services", { type: "json" }).catch(() => null)) || {};
+  const names = new Set([...(saved.mcp || []), ...env("OWNER_MCP_SERVERS").split(",").map((x) => x.trim()).filter(Boolean)]);
+  return { mcp: ALL_OWNER_MCP.filter((m) => names.has(m.name)), keys: saved.keys || [] };
+}
+let OWNER_MCP = [];
 const AGENT_TOOLSET = {
   type: "agent_toolset_20260401",
   default_config: { enabled: true, permission_policy: { type: "auto" } },
@@ -86,10 +96,10 @@ const INSTALL_TOOL = {
   },
 };
 
-const OWNER_NOTE = `This person is Steward's owner. They have extra tools:
-- Connected apps: ${OWNER_MCP.length ? OWNER_MCP.map((m) => m.label).join(", ") : "none yet (their logins have not been added)"}. Each action in them shows the owner a permission prompt; ask in chat first anyway, as your instructions say.
-- Tavily web research: POST https://api.tavily.com/search (or /extract, /crawl) with header "Authorization: Bearer $TAVILY_API_KEY". The key is filled in after the request leaves your computer; never print it. Tavily bills the owner's Tavily account, so ask before heavy use.
-- Netlify: https://api.netlify.com/api/v1 with header "Authorization: Bearer $NETLIFY_TOKEN" (same rule: never print it). Read freely; ask before changing or deploying anything.
+const ownerNote = (svc) => `This person is Steward's owner. They have extra tools:
+- Connected apps: ${svc.mcp.length ? svc.mcp.map((m) => m.label).join(", ") : "none"}. Each action in them shows the owner a permission prompt; ask in chat first anyway, as your instructions say.
+- Tavily web research${svc.keys.includes("tavily") ? "" : " (key not added yet)"}: POST https://api.tavily.com/search (or /extract, /crawl) with header "Authorization: Bearer $TAVILY_API_KEY". The key is filled in after the request leaves your computer; never print it. Tavily bills the owner's Tavily account, so ask before heavy use.
+- Netlify${svc.keys.includes("netlify") ? "" : " (key not added yet)"}: https://api.netlify.com/api/v1 with header "Authorization: Bearer $NETLIFY_TOKEN" (same rule: never print it). Read freely; ask before changing or deploying anything.
 - Their code: their GitHub repositories may be mounted under /workspace/<repo> (${REPOS.map((r) => r.name).join(", ")}). Push only when they ask, and only to a new branch named steward/<short-topic>.
 - Big queued jobs still go to the separate checkup; you can tell them to tap Run checkup in Settings.
 
@@ -171,7 +181,7 @@ function messageContent(b) {
 
 // Skills for a new session: the agent's own, plus every skill the owner has approved.
 async function sessionSkills(client) {
-  const installed = (await getStore("skills").get("installed", { type: "json" })) || [];
+  const installed = (await getStore({ name: "skills", consistency: "strong" }).get("installed", { type: "json" })) || [];
   if (!installed.length) return null;
   const agent = await client.beta.agents.retrieve(env("STEWARD_AGENT_ID"));
   const base = (agent.skills || []).map((k) => ({ type: k.type, skill_id: k.skill_id, ...(k.version ? { version: k.version } : {}) }));
@@ -201,15 +211,16 @@ async function installSkill(client, input) {
   const files = await Promise.all(input.files.map((f) =>
     toFile(Buffer.from(String(f.content), "utf8"), `${input.name}/${f.path}`)));
   const skill = await client.skills.create({ files, display_name: input.name });
-  const store = getStore("skills");
+  const store = getStore({ name: "skills", consistency: "strong" });
   const installed = (await store.get("installed", { type: "json" })) || [];
   installed.push({ skill_id: skill.id, name: input.name, source: String(input.source || ""), at: new Date().toISOString() });
   await store.setJSON("installed", installed);
   return skill.id;
 }
 
-async function startSession(client, store, who, remaining) {
-  const users = getStore("users");
+// Each person's memory store: the same notes in every chat, quick or computer.
+async function memoryFor(client, who) {
+  const users = getStore({ name: "users", consistency: "strong" });
   const ukey = userKey(who.email);
   let user = (await users.get(ukey, { type: "json" })) || {};
   if (!user.memory) {
@@ -221,9 +232,59 @@ async function startSession(client, store, who, remaining) {
     user = { ...user, memory: ms.id };
     await users.setJSON(ukey, user);
   }
+  return user.memory;
+}
+
+// The notes as text for the quick lane (kept short; newest files win when they don't all fit).
+async function readNotes(client, storeId) {
+  const items = [];
+  for await (const m of client.beta.memoryStores.memories.list(storeId, { path_prefix: "/", view: "full" })) {
+    if (m.type === "memory_prefix") continue;
+    items.push(m);
+    if (items.length >= 40) break;
+  }
+  items.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+  await Promise.all(items.slice(0, 12).map(async (m) => {
+    if (typeof m.content !== "string") m.content = (await client.beta.memoryStores.memories.retrieve(m.id, { memory_store_id: storeId }).catch(() => null))?.content || "";
+  }));
+  let out = "";
+  for (const m of items.slice(0, 12)) {
+    if (!m.content) continue;
+    const piece = `# ${m.path}\n${String(m.content).slice(0, 3000)}\n\n`;
+    if (out.length + piece.length > 8000) break;
+    out += piece;
+  }
+  return out.trim();
+}
+
+const REMEMBER = /\b(remember|don'?t forget|do not forget|note that|keep in mind|for future reference|from now on)\b/i;
+// Saves what the person asked to be remembered into /quick-notes.md, which every chat can read.
+async function rememberQuick(client, storeId, q) {
+  const line = `- ${new Date().toISOString().slice(0, 10)}: ${String(q).replace(/\s+/g, " ").trim().slice(0, 600)}`;
+  for (let i = 0; i < 3; i++) {
+    let existing = null;
+    for await (const m of client.beta.memoryStores.memories.list(storeId, { path_prefix: "/", view: "full" })) {
+      if (m.path === "/quick-notes.md") { existing = typeof m.content === "string" ? m : await client.beta.memoryStores.memories.retrieve(m.id, { memory_store_id: storeId }); break; }
+    }
+    try {
+      if (!existing) {
+        await client.beta.memoryStores.memories.create(storeId, { path: "/quick-notes.md", content: "Things the person asked Steward to remember (newest last):\n" + line + "\n" });
+      } else {
+        const content = (String(existing.content || "").trimEnd() + "\n" + line + "\n").slice(-60000);
+        await client.beta.memoryStores.memories.update(existing.id, { memory_store_id: storeId, content,
+          precondition: { type: "content_sha256", content_sha256: existing.content_sha256 } });
+      }
+      return true;
+    } catch (err) { console.error("rememberQuick", err?.status, err?.message); if (err?.status !== 409) throw err; }
+  }
+  return false;
+}
+
+async function startSession(client, store, who, remaining) {
+  const memory = await memoryFor(client, who);
   const resources = [{
     type: "memory_store",
-    memory_store_id: user.memory,
+    memory_store_id: memory,
     access: "read_write",
     instructions: "Your notes about this person. Check them when the request depends on their preferences, people or projects; update when you learn something worth keeping. Skip them for small talk and quick questions.",
   }];
@@ -231,8 +292,8 @@ async function startSession(client, store, who, remaining) {
     agent: env("STEWARD_AGENT_ID"),
     environment_id: env("STEWARD_ENVIRONMENT_ID"),
     async_tools: { type: "enabled" },
-    title: `Steward chat (${who.isOwner ? "owner" : ukey.slice(0, 8)})`,
-    metadata: { steward_user: ukey },
+    title: `Steward chat (${who.isOwner ? "owner" : userKey(who.email).slice(0, 8)})`,
+    metadata: { steward_user: userKey(who.email) },
     budget: { type: "limit", max_list_cost: { currency: "USD", amount: String(Math.max(1, remaining)) } },
     resources,
   };
@@ -243,6 +304,7 @@ async function startSession(client, store, who, remaining) {
     ...(skills ? { skills } : {}),
   };
   if (who.isOwner) {
+    OWNER_MCP = (await ownerServices(store)).mcp;
     if (OWNER_MCP.length) params.agent.mcp_servers = OWNER_MCP.map((m) => ({ type: "url", name: m.name, url: m.url }));
     params.agent.tools = [AGENT_TOOLSET, INSTALL_TOOL, ...OWNER_MCP.map((m) => ({
       type: "mcp_toolset",
@@ -308,7 +370,7 @@ function describeAsks(asks) {
 }
 
 function describeServices(asks) {
-  const label = (e) => OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name || "a tool";
+  const label = (e) => ALL_OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name || "a tool";
   const lines = asks.map((e) => {
     const input = JSON.stringify(e.input || {});
     return `- **${label(e)}**: \`${e.name}\`${input.length > 2 ? ` with ${input.length > 400 ? input.slice(0, 400) + "…" : input}` : ""}`;
@@ -339,32 +401,50 @@ async function answerInstall(client, store, e, allowed) {
 // Work that needs Steward's computer (files, code, research, his projects, approvals). Everything else
 // is answered right away by the quick brain (steward-ask), which also has live weather, time and news.
 const WORK = /\b(build|code|coding|script|program|debug|fix|deploy|repo|github|website|site|app|file|files|pdf|docx?|word doc|spreadsheet|excel|xlsx|csv|powerpoint|pptx|slides?|deck|chart|graph|analy[sz]e|analysis|research|report|summari[sz]e|document|draft|write (me |up )?(a|an|the|my)|create|make (me )?(a|an|my)|plan|compare|translate|install|skill|proposal|resume|letter|essay|outline|study guide|bible study|run|calculate|data)\b/i;
+// After real work, a follow-up that changes or refers back to it stays on the computer.
+const FOLLOW_UP = /\b(add|change|update|edit|remove|delete|rename|column|row|sort|convert|format|fix|again|redo|undo|instead|also|more|it|that|this|them|those|these|one)\b/i;
 const ANSWER_WORDS = /^(allow|yes|yeah|yep|ok|okay|sure|go ahead|approve|do it|y|deny|no|nope|stop|don't|dont|n)\W*$/i;
 const needsComputer = (b) => (Array.isArray(b.attachments) && b.attachments.length > 0) || String(b.q).length > 400 || WORK.test(String(b.q));
 
-const LANE_NOTE = "How you work: you answer conversation and quick questions directly. Files, code, documents, research projects and the owner's projects are done in your workspace computer, which handles any message that asks for them. Earlier replies in this chat that say a file was made or work was done came from that workspace and are true: never retract, correct or doubt them, and never apologize for them. Do not claim new work yourself in this reply; if something needs the workspace, say you'll do it and the user just asks.";
+const LANE_NOTE = "Your saved notes about this person (below, when there are any) are the same in every chat. When they ask you to remember something it is saved to those notes automatically, so say plainly that you'll remember it, in every chat. How you work: you answer conversation and quick questions directly. Files, code, documents, research projects and the owner's projects are done in your workspace computer, which handles any message that asks for them. Earlier replies in this chat that say a file was made or work was done came from that workspace and are true: never retract, correct or doubt them, and never apologize for them. Do not claim new work yourself in this reply; if something needs the workspace, say you'll do it and the user just asks.";
 
 async function quickLane(b, who, store, chatKey) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  let notes = "", memErr = "";
+  try {
+    const memory = await memoryFor(client, who);
+    const [saved, n] = await Promise.all([
+      REMEMBER.test(String(b.q)) ? rememberQuick(client, memory, b.q).catch((err) => { memErr = `${err?.status || ""} ${String(err?.message || err).slice(0, 300)}`; return false; }) : Promise.resolve(null),
+      readNotes(client, memory).catch((err) => { memErr += " read: " + String(err?.message || err).slice(0, 300); return ""; }),
+    ]);
+    notes = n;
+    if (saved === false) return null;   // couldn't save it: let the computer lane do it properly
+  } catch (err) { memErr = "outer " + String(err?.message || err).slice(0, 300); }
   const r = await fetch(env("QUICK_BRAIN_URL") || "https://steward-connect.netlify.app/.netlify/functions/steward-ask", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ q: b.q, token: b.token, name: b.name, persona: b.persona, lang: b.lang, tz: b.tz, tier: b.tier,
       history: b.history, rules: b.rules, chat: b.chat, nojob: true,
-      context: [b.context, LANE_NOTE].filter(Boolean).join("\n\n") }),
+      context: [b.context, LANE_NOTE, notes ? "Your saved notes about this person:\n" + notes : ""].filter(Boolean).join("\n\n") }),
   }).catch(() => null);
   const out = r && r.ok ? await r.json().catch(() => null) : null;
   if (!out || !out.reply || out.job || out.planQueued) return null;   // anything bigger goes to the computer
   // Remember the exchange so the computer lane knows what was said here.
   const chat = (await store.get(chatKey, { type: "json" })) || {};
   chat.quick = [...(chat.quick || []), { q: String(b.q).slice(0, 2000), a: String(out.reply).slice(0, 3000) }].slice(-12);
+  chat.lastLane = "quick";
   await store.setJSON(chatKey, chat);
   return json({ reply: out.reply, lane: "quick" });
 }
 
+const FILES_NOTE = "Files: save every file you make or change for the person in /mnt/session/outputs/ (write the newest version there each time). Files there are given to the person as download links under your reply automatically, so don't paste the whole file into chat; describe it in a line or two.";
+
 async function handleAsk(b, who) {
   const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
-  const store = getStore("agent-chat");
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
   const chatKey = `chat/${userKey(who.email)}/${createHash("sha256").update(String(b.chat || "default")).digest("hex").slice(0, 24)}`;
-  if (env("QUICK_LANE") !== "off" && !needsComputer(b) && !ANSWER_WORDS.test(String(b.q).trim())) {
+  const before = await store.get(chatKey, { type: "json" }).catch(() => null);
+  const followUp = before?.lastLane === "computer" && FOLLOW_UP.test(String(b.q));
+  if (env("QUICK_LANE") !== "off" && !followUp && !needsComputer(b) && !ANSWER_WORDS.test(String(b.q).trim())) {
     const quick = await quickLane(b, who, store, chatKey);
     if (quick) return quick;
   }
@@ -423,7 +503,7 @@ async function handleAsk(b, who) {
   const missed = quickTurns.length
     ? "Earlier in this chat (answered quickly, outside this workspace):\n" + quickTurns.map((x) => `Person: ${x.q}\nSteward: ${x.a}`).join("\n\n")
     : "";
-  const note = [settingsNote(b, who), who.isOwner ? OWNER_NOTE : ""].filter(Boolean).join("\n\n");
+  const note = [settingsNote(b, who), FILES_NOTE, who.isOwner ? ownerNote(await ownerServices(store)) : ""].filter(Boolean).join("\n\n");
   const noteHash = createHash("sha256").update(note).digest("hex");
   if (!events.length) {
     if (note && chat.noteHash !== noteHash) events.push({ type: "system.message", content: [{ type: "text", text: note }] });
@@ -436,6 +516,7 @@ async function handleAsk(b, who) {
 
   const job = randomUUID();
   const sentIds = (sent?.data || []).map((e) => e.id).filter(Boolean);
+  chat.lastLane = "computer";
   await store.setJSON(`job/${job}`, { email: who.email, session: session.id, chatKey, since: started, sent: sentIds });
   await store.setJSON(chatKey, chat);
   await spend.save();
@@ -445,14 +526,31 @@ async function handleAsk(b, who) {
     await new Promise((r) => setTimeout(r, 700));
     const res = await handlePoll({ poll: job }, who);
     const out = await res.clone().json().catch(() => null);
-    if (out?.done) return json({ reply: out.reply, lane: "computer" });
+    if (out?.done) return json({ reply: out.reply, lane: "computer", files: out.files || [] });
   }
   return json({ job });
 }
 
+// Opening a chat gets Steward's computer ready before the first message, so real work starts sooner.
+async function handleWarm(b, who) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
+  const chatKey = `chat/${userKey(who.email)}/${createHash("sha256").update(String(b.chat || "default")).digest("hex").slice(0, 24)}`;
+  const chat = (await store.get(chatKey, { type: "json" })) || {};
+  if (chat.session) return json({ ok: true, ready: true });
+  const spend = await spendRecord(store, who);
+  const remaining = capFor(who.plan) - spend.spent();
+  if (remaining <= 0) return json({ ok: true, ready: false });
+  const session = await startSession(client, store, who, remaining);
+  spend.note(session.id, 0);
+  await spend.save();
+  await store.setJSON(chatKey, { ...chat, session: session.id, started: new Date(Date.now() - 2000).toISOString() });
+  return json({ ok: true, ready: true });
+}
+
 async function handlePoll(b, who) {
   const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
-  const store = getStore("agent-chat");
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
   const job = await store.get(`job/${String(b.poll).replace(/[^0-9a-f-]/gi, "")}`, { type: "json" });
   if (!job || job.email !== who.email) return json({ done: true, reply: "I couldn't find that conversation turn." });
 
@@ -464,10 +562,15 @@ async function handlePoll(b, who) {
   const sent = new Set(job.sent || []);
   let ours = sent.size === 0;
   const asks = trackAsks();
+  let status = "Starting up…";
+  let wrote = false;
   for await (const e of client.beta.sessions.events.list(job.session, { "created_at[gte]": job.since })) {
     asks.see(e);
     if (sent.has(e.id)) ours = true;
     if (!ours) continue;
+    if (e.type === "span.model_request_start") status = "Thinking…";
+    if (e.type === "agent.tool_use") { status = TOOL_STATUS[e.name] || "Working…"; if (e.name === "write" || e.name === "edit" || e.name === "bash") wrote = true; }
+    if (e.type === "agent.mcp_tool_use") status = `Using ${ALL_OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name}…`;
     if (e.type === "agent.message") texts.push((e.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
     if (e.type === "session.status_idle") idle = e;
     if (e.type === "session.status_terminated") failed = true;
@@ -487,29 +590,148 @@ async function handlePoll(b, who) {
     const before = texts.filter(Boolean).join("\n\n");
     return json({ done: true, reply: (before ? before + "\n\n" : "") + describeAsks(open) });
   }
-  if (!failed && (session.status === "running" || session.status === "rescheduling" || !ours || !idle)) return json({ done: false });
-  if (session.status === "idle" && stop === "requires_action") return json({ done: false });
+  const partial = texts.filter(Boolean).join("\n\n").trim();
+  if (!failed && (session.status === "running" || session.status === "rescheduling" || !ours || !idle)) return json({ done: false, status, partial });
+  if (session.status === "idle" && stop === "requires_action") return json({ done: false, status, partial });
 
   let reply = texts.filter(Boolean).join("\n\n").trim();
   if (stop === "budget_reached")
     reply = (reply ? reply + "\n\n" : "") + "I stopped here because this month's Steward allowance is used up.";
   if (failed || session.status === "terminated")
     reply = (reply ? reply + "\n\n" : "") + "Something went wrong on my side and this conversation ended. Start a new chat and ask me again.";
-  return json({ done: true, reply: reply || "Done." });
+  const files = await sessionFiles(client, job, wrote).catch(() => []);
+  if (files.length) reply = (reply ? reply + "\n\n" : "") + "**Your files** (tap to open or save):\n" + files.map((f) => `- [${f.name}](${f.url}) (${f.size})`).join("\n");
+  return json({ done: true, reply: reply || "Done.", files });
+}
+
+const TOOL_STATUS = { bash: "Running code…", write: "Writing a file…", edit: "Editing a file…", read: "Reading…",
+  glob: "Looking through files…", grep: "Searching files…", web_search: "Searching the web…", web_fetch: "Reading a web page…" };
+
+// Download links: signed, so only the person who got the link can open the file (good for 30 days).
+const dlKey = () => createHash("sha256").update("steward-download:" + env("ANTHROPIC_API_KEY")).digest();
+const dlSig = (id, exp) => createHmac("sha256", dlKey()).update(`${id}.${exp}`).digest("base64url");
+const DL_BASE = "https://steward-agent.netlify.app/.netlify/functions/agent-chat";
+const human = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} bytes`;
+
+// Files the agent saved in /mnt/session/outputs/ during this turn.
+async function sessionFiles(client, job, wrote) {
+  const since = Date.parse(job.since) || 0;
+  for (let attempt = 0; attempt < (wrote ? 3 : 1); attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 1200));
+    const seen = new Map();
+    for await (const f of client.beta.files.list({ scope_id: job.session, betas: ["managed-agents-2026-04-01"] })) {
+      if ((Date.parse(f.created_at) || 0) < since || f.downloadable === false) continue;
+      const prev = seen.get(f.filename);
+      if (!prev || Date.parse(f.created_at) > Date.parse(prev.created_at)) seen.set(f.filename, f);
+    }
+    if (seen.size) {
+      const exp = Math.floor(Date.now() / 1000) + 30 * 86400;
+      return [...seen.values()].slice(0, 20).map((f) => ({
+        name: f.filename, size: human(Number(f.size_bytes || 0)), type: f.mime_type || "",
+        url: `${DL_BASE}?f=${encodeURIComponent(f.id)}&e=${exp}&s=${dlSig(f.id, exp)}`,
+      }));
+    }
+  }
+  return [];
+}
+
+async function handleDownload(url) {
+  const id = url.searchParams.get("f") || "", exp = Number(url.searchParams.get("e") || 0), sig = url.searchParams.get("s") || "";
+  const want = Buffer.from(dlSig(id, exp)), got = Buffer.from(sig);
+  if (!id || exp < Date.now() / 1000 || want.length !== got.length || !timingSafeEqual(want, got))
+    return new Response("This download link has expired. Ask Steward for the file again.", { status: 403, headers: { "content-type": "text/plain" } });
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const meta = await client.beta.files.retrieveMetadata(id);
+  const res = await client.beta.files.download(id);
+  const name = String(meta.filename || "file").replace(/[^\w .()-]/g, "_");
+  return new Response(res.body, { headers: {
+    "content-type": meta.mime_type || "application/octet-stream",
+    "content-disposition": `inline; filename="${name}"`,
+    "cache-control": "private, max-age=3600",
+  } });
+}
+
+// The owner's service logins, saved from /connect.html into the owner vault (never stored anywhere else).
+async function isOwnerKey(key) {
+  if (!key) return false;
+  try {
+    const r = await fetch(AUTH_URL, { method: "POST", headers: { "content-type": "application/json", "x-steward-owner-key": key },
+      body: JSON.stringify({ action: "list_pending" }), signal: AbortSignal.timeout(15000) });
+    const d = await r.json();
+    return d?.ok === true;
+  } catch { return false; }
+}
+
+async function handleServices(b) {
+  if (!(await isOwnerKey(String(b.ownerKey || "").trim()))) return json({ ok: false, error: "That Steward Key isn't right." }, 403);
+  const vault = env("STEWARD_OWNER_VAULT_ID");
+  if (!vault) return json({ ok: false, error: "No owner vault is set on this site." });
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
+  const saved = (await store.get("owner-services", { type: "json" }).catch(() => null)) || { mcp: [], keys: [] };
+  const existing = [];
+  for await (const c of client.beta.vaults.credentials.list(vault)) if (!c.archived_at) existing.push(c);
+  const given = b.services && typeof b.services === "object" ? b.services : {};
+  const done = [], failed = [];
+  for (const [name, raw] of Object.entries(given)) {
+    const token = String(raw || "").trim();
+    if (!token) continue;
+    const mcp = ALL_OWNER_MCP.find((m) => m.name === name);
+    const key = OWNER_KEYS[name];
+    if (!mcp && !key) continue;
+    try {
+      const old = existing.filter((c) => mcp ? c.auth?.mcp_server_url === mcp.url : c.auth?.secret_name === key.secret);
+      for (const c of old) await client.beta.vaults.credentials.archive(c.id, { vault_id: vault });
+      if (mcp) {
+        await client.beta.vaults.credentials.create(vault, { display_name: mcp.label, auth: { type: "static_bearer", mcp_server_url: mcp.url, token } });
+        saved.mcp = [...new Set([...(saved.mcp || []), name])];
+      } else {
+        await client.beta.vaults.credentials.create(vault, { display_name: key.label, auth: { type: "environment_variable",
+          secret_name: key.secret, secret_value: token, networking: { type: "limited", allowed_hosts: key.hosts }, injection_location: { header: true, body: false } } });
+        saved.keys = [...new Set([...(saved.keys || []), name])];
+      }
+      done.push(mcp ? mcp.label : key.label);
+    } catch (err) {
+      failed.push(`${mcp ? mcp.label : key.label}: ${err?.message || err}`);
+    }
+  }
+  for (const name of Array.isArray(b.remove) ? b.remove : []) {
+    const mcp = ALL_OWNER_MCP.find((m) => m.name === name), key = OWNER_KEYS[name];
+    for (const c of existing.filter((c) => (mcp && c.auth?.mcp_server_url === mcp.url) || (key && c.auth?.secret_name === key.secret)))
+      await client.beta.vaults.credentials.archive(c.id, { vault_id: vault }).catch(() => {});
+    saved.mcp = (saved.mcp || []).filter((n) => n !== name); saved.keys = (saved.keys || []).filter((n) => n !== name);
+  }
+  saved.at = new Date().toISOString();
+  await store.setJSON("owner-services", saved);
+  const connected = [...ALL_OWNER_MCP.filter((m) => saved.mcp.includes(m.name)).map((m) => m.name), ...(saved.keys || [])];
+  return json({ ok: failed.length === 0, saved: done, failed, connected });
 }
 
 export default async (req) => {
+  if (req.method === "GET") {
+    const url = new URL(req.url);
+    if (url.searchParams.get("f")) return handleDownload(url).catch((err) => { console.error("download", err); return new Response("Couldn't get that file right now.", { status: 502 }); });
+  }
   if (req.method !== "POST") return json({ error: "Use POST." }, 405);
   const missing = ["ANTHROPIC_API_KEY", "STEWARD_AGENT_ID", "STEWARD_ENVIRONMENT_ID", "OWNER_EMAIL"].filter((k) => !env(k));
   if (missing.length) return json({ reply: `Steward's agent isn't set up yet (missing ${missing.join(", ")}).` });
 
   let b = {};
   try { b = await req.json(); } catch {}
+  if (b.services || b.servicesStatus) {
+    if (b.servicesStatus) {
+      if (!(await isOwnerKey(String(b.ownerKey || "").trim()))) return json({ ok: false, error: "That Steward Key isn't right." }, 403);
+      const s = (await getStore({ name: "agent-chat", consistency: "strong" }).get("owner-services", { type: "json" }).catch(() => null)) || {};
+      return json({ ok: true, connected: [...(s.mcp || []), ...(s.keys || [])] });
+    }
+    try { return await handleServices(b); } catch (err) { console.error("services", err); return json({ ok: false, error: String(err?.message || err) }); }
+  }
   const who = await whoIs(String(b.token || ""));
   if (!who) return json({ auth: false });
 
   try {
     if (b.poll) return await handlePoll(b, who);
+    if (b.warm) return await handleWarm(b, who);
     if (typeof b.q === "string" && b.q.trim()) return await handleAsk(b, who);
     return json({ reply: "Okay." });
   } catch (err) {

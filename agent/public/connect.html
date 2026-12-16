@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect your services</title>
+<style>
+:root { --bg:#f6f8fb; --card:#fff; --text:#14202e; --muted:#5b6b7d; --line:#d9e1ea; --accent:#1E5490; --ok:#1f7a45; --bad:#b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0e141b; --card:#16202b; --text:#e8eef5; --muted:#9db0c4; --line:#2a3846; --accent:#6fa8e8; --ok:#5fd08a; --bad:#ff8a80; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 -apple-system, system-ui, Inter, sans-serif; }
+main { max-width:560px; margin:0 auto; padding:24px 16px 48px; }
+h1 { font-size:24px; margin:0 0 4px; }
+p.lead { color:var(--muted); margin:0 0 20px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+label { display:block; font-weight:600; margin-bottom:4px; }
+.hint { color:var(--muted); font-size:14px; margin:0 0 8px; }
+.hint a { color:var(--accent); }
+input { width:100%; font-size:16px; padding:12px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
+.row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.pill { font-size:13px; padding:2px 10px; border-radius:999px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+.pill.on { color:var(--ok); border-color:var(--ok); }
+button { width:100%; font-size:17px; font-weight:600; padding:14px; border:0; border-radius:12px; background:var(--accent); color:#fff; }
+#msg { margin-top:14px; font-weight:600; }
+#msg.ok { color:var(--ok); } #msg.bad { color:var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Connect your services</h1>
+  <p class="lead">Paste a key for each service you want Steward to use. Keys go straight into Steward's locked vault and are never shown again. Leave a box empty to keep what's there.</p>
+
+  <div class="card">
+    <label for="ownerKey">Your Steward Key</label>
+    <p class="hint">The same key you sign in to Steward with as the owner.</p>
+    <input id="ownerKey" type="password" autocomplete="current-password">
+  </div>
+
+  <div class="card">
+    <div class="row"><label for="tavily">Tavily (web research)</label><span class="pill" data-for="tavily">not connected</span></div>
+    <p class="hint">Key starts with <b>tvly-</b>. Get it at <a href="https://app.tavily.com" target="_blank">app.tavily.com</a> → API Keys.</p>
+    <input id="tavily" type="password" autocomplete="off">
+  </div>
+  <div class="card">
+    <div class="row"><label for="netlify">Netlify</label><span class="pill" data-for="netlify">not connected</span></div>
+    <p class="hint"><a href="https://app.netlify.com/user/applications#personal-access-tokens" target="_blank">app.netlify.com → User settings → Applications</a> → New access token.</p>
+    <input id="netlify" type="password" autocomplete="off">
+  </div>
+  <div class="card">
+    <div class="row"><label for="monday">monday.com</label><span class="pill" data-for="monday">not connected</span></div>
+    <p class="hint">In monday.com: your picture → <b>Developers</b> → <b>API token</b> → Copy.</p>
+    <input id="monday" type="password" autocomplete="off">
+  </div>
+  <div class="card">
+    <div class="row"><label for="huggingface">Hugging Face</label><span class="pill" data-for="huggingface">not connected</span></div>
+    <p class="hint">Starts with <b>hf_</b>. <a href="https://huggingface.co/settings/tokens" target="_blank">huggingface.co/settings/tokens</a> → Create new token (Read).</p>
+    <input id="huggingface" type="password" autocomplete="off">
+  </div>
+  <div class="card">
+    <div class="row"><label for="speko">Speko (calls, voice)</label><span class="pill" data-for="speko">not connected</span></div>
+    <p class="hint">Your Speko API key from your Speko dashboard.</p>
+    <input id="speko" type="password" autocomplete="off">
+  </div>
+
+  <button id="save">Save to Steward</button>
+  <div id="msg" role="status"></div>
+</main>
+<script>
+const API = "/.netlify/functions/agent-chat";
+const ids = ["tavily", "netlify", "monday", "huggingface", "speko"];
+const $ = (id) => document.getElementById(id);
+function show(connected) {
+  document.querySelectorAll(".pill").forEach((p) => {
+    const on = connected.includes(p.dataset.for);
+    p.textContent = on ? "connected" : "not connected"; p.classList.toggle("on", on);
+  });
+}
+async function call(body) {
+  const r = await fetch(API, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  return r.json().catch(() => ({ ok: false, error: "No answer from Steward." }));
+}
+$("ownerKey").addEventListener("change", async () => {
+  const d = await call({ servicesStatus: true, ownerKey: $("ownerKey").value });
+  if (d.ok) show(d.connected || []);
+});
+$("save").addEventListener("click", async () => {
+  const msg = $("msg"); msg.className = ""; msg.textContent = "Saving…";
+  const services = {};
+  ids.forEach((id) => { if ($(id).value.trim()) services[id] = $(id).value.trim(); });
+  if (!Object.keys(services).length) { msg.className = "bad"; msg.textContent = "Paste at least one key first."; return; }
+  const d = await call({ services, ownerKey: $("ownerKey").value });
+  if (d.connected) show(d.connected);
+  if (d.ok) { ids.forEach((id) => ($(id).value = "")); msg.className = "ok"; msg.textContent = "Saved: " + d.saved.join(", ") + ". Steward uses them in your next new chat."; }
+  else { msg.className = "bad"; msg.textContent = d.error || ("Didn't save: " + (d.failed || []).join("; ")); }
+});
+</script>
+</body>
+</html>
