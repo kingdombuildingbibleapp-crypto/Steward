@@ -423,7 +423,9 @@ const WORK = /\b(build|code|coding|script|program|debug|fix|deploy|repo|github|w
 // After real work, a follow-up that changes or refers back to it stays on the computer.
 const FOLLOW_UP = /\b(add|change|update|edit|remove|delete|rename|column|row|sort|convert|format|fix|again|redo|undo|instead|also|more|it|that|this|them|those|these|one)\b/i;
 const ANSWER_WORDS = /^(allow|yes|yeah|yep|ok|okay|sure|go ahead|approve|do it|y|deny|no|nope|stop|don't|dont|n)\W*$/i;
-const needsComputer = (b) => (Array.isArray(b.attachments) && b.attachments.length > 0) || String(b.q).length > 400 || WORK.test(String(b.q));
+// Photos alone ("what is this?") stay on the fast brain, which can see; other files go to the computer.
+const isPhoto = (a) => a && a.type === "image" && /^image\/(jpeg|png|gif|webp)$/.test(String(a.media_type || ""));
+const needsComputer = (b) => (Array.isArray(b.attachments) && b.attachments.some((a) => !isPhoto(a))) || String(b.q).length > 400 || WORK.test(String(b.q));
 
 const LANE_NOTE = "Your saved notes about this person (below, when there are any) are the same in every chat. When they ask you to remember something it is saved to those notes automatically, so say plainly that you'll remember it, in every chat. How you work: you answer conversation and quick questions directly. Files, code, documents, research projects and the owner's projects are done in your workspace computer, which handles any message that asks for them. Earlier replies in this chat that say a file was made or work was done came from that workspace and are true: never retract, correct or doubt them, and never apologize for them. Do not claim new work yourself in this reply; if something needs the workspace, say you'll do it and the user just asks.";
 
