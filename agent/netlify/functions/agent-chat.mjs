@@ -280,7 +280,7 @@ async function rememberQuick(client, storeId, q) {
   return false;
 }
 
-async function startSession(client, store, who, remaining) {
+async function startSession(client, store, who, remaining, opts = {}) {
   const memory = await memoryFor(client, who);
   const resources = [{
     type: "memory_store",
@@ -300,7 +300,7 @@ async function startSession(client, store, who, remaining) {
   const skills = await sessionSkills(client);
   params.agent = {
     type: "agent_with_overrides", id: env("STEWARD_AGENT_ID"),
-    model: { id: env("STEWARD_MODEL") || "claude-opus-5-5", effort: env("STEWARD_EFFORT") || "medium" },
+    model: { id: opts.model || EVERYDAY_MODEL(), effort: env("STEWARD_EFFORT") || "medium" },
     ...(skills ? { skills } : {}),
   };
   if (who.isOwner) {
@@ -330,7 +330,26 @@ async function startSession(client, store, who, remaining) {
       })));
     }
   }
-  return client.beta.sessions.create(params);
+  for (const f of (opts.files || []).slice(0, 20)) resources.push({ type: "file", file_id: f.id, mount_path: `/earlier/${String(f.name).replace(/[^\w .()-]/g, "_")}` });
+  // If the chosen brain isn't available on this account, step down: Fable → Opus → Sonnet.
+  const chain = [params.agent.model.id, ...["claude-opus-5-5", "claude-sonnet-5-5"].filter((m) => m !== params.agent.model.id)];
+  let lastErr;
+  for (const id of chain) {
+    params.agent.model = { ...params.agent.model, id };
+    try {
+      const sess = await client.beta.sessions.create(params);
+      sess._model = id;
+      return sess;
+    } catch (err) {
+      lastErr = err;
+      if (err?.status === 400 && /file|resource/i.test(String(err?.message)) && params.resources.some((r) => r.type === "file")) {
+        params.resources = params.resources.filter((r) => r.type !== "file");   // couldn't bring earlier files: start without them
+        try { const sess = await client.beta.sessions.create(params); sess._model = id; return sess; } catch (e2) { lastErr = e2; }
+      }
+      if (!(err?.status === 400 || err?.status === 404) || !/model/i.test(String(err?.message))) throw err;
+    }
+  }
+  throw lastErr;
 }
 
 // Pending questions for the person: "may I use this service?" and "may I install this skill?".
@@ -408,52 +427,68 @@ const needsComputer = (b) => (Array.isArray(b.attachments) && b.attachments.leng
 
 const LANE_NOTE = "Your saved notes about this person (below, when there are any) are the same in every chat. When they ask you to remember something it is saved to those notes automatically, so say plainly that you'll remember it, in every chat. How you work: you answer conversation and quick questions directly. Files, code, documents, research projects and the owner's projects are done in your workspace computer, which handles any message that asks for them. Earlier replies in this chat that say a file was made or work was done came from that workspace and are true: never retract, correct or doubt them, and never apologize for them. Do not claim new work yourself in this reply; if something needs the workspace, say you'll do it and the user just asks.";
 
-async function quickLane(b, who, store, chatKey) {
+// The quick lane's memory: saves "remember …" straight to the person's notes and reads the notes back.
+// Returns null when a save failed (the computer lane then does it properly).
+async function quickMemory(b, who) {
   const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
-  let notes = "", memErr = "";
   try {
     const memory = await memoryFor(client, who);
-    const [saved, n] = await Promise.all([
-      REMEMBER.test(String(b.q)) ? rememberQuick(client, memory, b.q).catch((err) => { memErr = `${err?.status || ""} ${String(err?.message || err).slice(0, 300)}`; return false; }) : Promise.resolve(null),
-      readNotes(client, memory).catch((err) => { memErr += " read: " + String(err?.message || err).slice(0, 300); return ""; }),
+    const [saved, notes] = await Promise.all([
+      REMEMBER.test(String(b.q)) ? rememberQuick(client, memory, b.q).catch(() => false) : Promise.resolve(null),
+      readNotes(client, memory).catch(() => ""),
     ]);
-    notes = n;
-    if (saved === false) return null;   // couldn't save it: let the computer lane do it properly
-  } catch (err) { memErr = "outer " + String(err?.message || err).slice(0, 300); }
+    return saved === false ? null : notes;
+  } catch { return ""; }
+}
+const quickContext = (b, notes) => [b.context, LANE_NOTE, notes ? "Your saved notes about this person:\n" + notes : ""].filter(Boolean).join("\n\n");
+async function rememberQuickTurn(store, chatKey, q, a) {
+  const chat = (await store.get(chatKey, { type: "json" })) || {};
+  chat.quick = [...(chat.quick || []), { q: String(q).slice(0, 2000), a: String(a).slice(0, 3000) }].slice(-12);
+  chat.lastLane = "quick";
+  await store.setJSON(chatKey, chat);
+}
+
+async function quickLane(b, who, store, chatKey) {
+  const notes = await quickMemory(b, who);
+  if (notes === null) return null;
   const r = await fetch(env("QUICK_BRAIN_URL") || "https://steward-connect.netlify.app/.netlify/functions/steward-ask", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ q: b.q, token: b.token, name: b.name, persona: b.persona, lang: b.lang, tz: b.tz, tier: b.tier,
       history: b.history, rules: b.rules, chat: b.chat, nojob: true,
-      context: [b.context, LANE_NOTE, notes ? "Your saved notes about this person:\n" + notes : ""].filter(Boolean).join("\n\n") }),
+      context: quickContext(b, notes) }),
   }).catch(() => null);
   const out = r && r.ok ? await r.json().catch(() => null) : null;
   if (!out || !out.reply || out.job || out.planQueued) return null;   // anything bigger goes to the computer
   // Remember the exchange so the computer lane knows what was said here.
-  const chat = (await store.get(chatKey, { type: "json" })) || {};
-  chat.quick = [...(chat.quick || []), { q: String(b.q).slice(0, 2000), a: String(out.reply).slice(0, 3000) }].slice(-12);
-  chat.lastLane = "quick";
-  await store.setJSON(chatKey, chat);
+  await rememberQuickTurn(store, chatKey, b.q, out.reply);
   return json({ reply: out.reply, lane: "quick" });
 }
 
 const FILES_NOTE = "Files: save every file you make or change for the person in /mnt/session/outputs/ (write the newest version there each time). Files there are given to the person as download links under your reply automatically, so don't paste the whole file into chat; describe it in a line or two.";
 
-async function handleAsk(b, who) {
-  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
-  const store = getStore({ name: "agent-chat", consistency: "strong" });
-  const chatKey = `chat/${userKey(who.email)}/${createHash("sha256").update(String(b.chat || "default")).digest("hex").slice(0, 24)}`;
-  const before = await store.get(chatKey, { type: "json" }).catch(() => null);
-  const followUp = before?.lastLane === "computer" && FOLLOW_UP.test(String(b.q));
-  if (env("QUICK_LANE") !== "off" && !followUp && !needsComputer(b) && !ANSWER_WORDS.test(String(b.q).trim())) {
-    const quick = await quickLane(b, who, store, chatKey);
-    if (quick) return quick;
-  }
+const chatKeyFor = (who, b) => `chat/${userKey(who.email)}/${createHash("sha256").update(String(b.chat || "default")).digest("hex").slice(0, 24)}`;
+const wantsQuick = (b, before) => env("QUICK_LANE") !== "off" && !(before?.lastLane === "computer" && FOLLOW_UP.test(String(b.q)))
+  && !needsComputer(b) && !ANSWER_WORDS.test(String(b.q).trim());
+
+// Brains: Sonnet for everyday work on his computer; Fable only for real building or debugging.
+const EVERYDAY_MODEL = () => env("STEWARD_MODEL") || "claude-sonnet-5-5";
+const BUILD_MODEL = () => env("STEWARD_BUILD_MODEL") || "claude-fable-5-2";
+function isHardBuild(q) {
+  const s = String(q || "").toLowerCase();
+  if (/```/.test(q || "") && /\b(fix|debug|error|bug|broken|crash|fail)/.test(s)) return true;
+  if (/\b(build|rebuild|redesign|refactor|architect|debug|troubleshoot|diagnose|implement|port|migrate)\b/.test(s) && /\b(app|site|website|code|script|function|feature|api|endpoint|database|server|backend|frontend|plugin|extension|game|bot|system|pipeline|integration|bug|error|crash|build|repo|project)\b/.test(s)) return true;
+  if (/\b(fix|debug|solve)\b.*\b(bug|error|crash|exception|stack ?trace|broken build|failing (test|build)|compile)/.test(s)) return true;
+  return false;
+}
+
+// Everything before a message goes to his computer: the session (new, reused, or moved up to the build brain),
+// the month's allowance, answers to open permission questions, and the notes he needs. Returns {resp} to stop early.
+async function prepComputer(b, who, client, store, chatKey) {
   let chat = await store.get(chatKey, { type: "json" });
   const quickTurns = chat?.quick || [];
   const spend = await spendRecord(store, who);
   const cap = capFor(who.plan);
 
-  // Bring the month's spend up to date with this chat's session before deciding anything.
   let session = null;
   if (chat?.session) {
     try {
@@ -465,19 +500,35 @@ async function handleAsk(b, who) {
   const remaining = cap - spend.spent();
   if (remaining <= 0) {
     await spend.save();
-    return json({ reply: "You've used this month's Steward allowance, so I can't take on new work until next month. (Plan limits keep costs predictable.)" });
+    return { resp: { reply: "You've used this month's Steward allowance, so I can't take on new work until next month. (Plan limits keep costs predictable.)" } };
   }
 
   const started = new Date(Date.now() - 2000).toISOString();
   const events = [];
+  const hard = isHardBuild(b.q);
+  let carry = "";
 
-  if (session) {
-    // Keep the hard cap at "spent so far + what's left this month".
+  // A real build or debugging job in an everyday chat moves to the build brain, with this chat's files brought along.
+  if (session && hard && chat.model && chat.model !== BUILD_MODEL()) {
+    const open = await pendingAsks(client, session.id, chat.askedSince || chat.started || started).catch(() => []);
+    if (!open.length) {
+      const earlier = await sessionFiles(client, { session: session.id, since: "1970-01-01T00:00:00Z" }, false).catch(() => []);
+      const ids = earlier.map((f) => ({ id: new URL(f.url).searchParams.get("f"), name: f.name })).filter((f) => f.id);
+      const prev = session;
+      session = await startSession(client, store, who, remaining, { model: BUILD_MODEL(), files: ids });
+      spend.note(session.id, 0);
+      if (typeof client.beta.sessions.archive === "function") await client.beta.sessions.archive(prev.id).catch(() => {});
+      const hist = (Array.isArray(b.history) ? b.history : []).slice(-10).map((m) => `${m.role === "user" ? "Person" : "Steward"}: ${String(m.content || "").slice(0, 1500)}`).join("\n\n");
+      carry = (hist ? "Earlier in this chat:\n" + hist + "\n\n" : "") + (ids.length ? `Files you made earlier in this chat are in /mnt/session/uploads/earlier/ (read-only): ${ids.map((f) => f.name).join(", ")}. Save new versions in /mnt/session/outputs/.` : "");
+      chat = { ...chat, session: session.id, started, model: session._model, noteHash: "" };
+    }
+  }
+
+  if (session && chat.session === session.id && !carry) {
     const target = cents(session.usage) + remaining;
     if (Number(session.budget?.max_list_cost?.amount) !== target) {
       await client.beta.sessions.update(session.id, { budget: { type: "limit", max_list_cost: { currency: "USD", amount: String(target) } } });
     }
-    // Answer any open permission question from the reply.
     const open = await pendingAsks(client, session.id, chat.askedSince || chat.started || started);
     if (open.length) {
       const said = String(b.q).trim().toLowerCase();
@@ -494,10 +545,10 @@ async function handleAsk(b, who) {
       const plainAnswer = /^(allow|yes|yeah|yep|ok|okay|sure|go ahead|approve|do it|y|deny|no|nope|stop|don't|dont|n)\W*$/.test(said);
       if (!plainAnswer) events.push({ type: "user.message", content: messageContent(b) });
     }
-  } else {
-    session = await startSession(client, store, who, remaining);
+  } else if (!session) {
+    session = await startSession(client, store, who, remaining, { model: hard ? BUILD_MODEL() : EVERYDAY_MODEL() });
     spend.note(session.id, 0);
-    chat = { session: session.id, started };
+    chat = { ...(chat || {}), session: session.id, started, model: session._model, noteHash: "" };
   }
 
   const missed = quickTurns.length
@@ -506,22 +557,41 @@ async function handleAsk(b, who) {
   const note = [settingsNote(b, who), FILES_NOTE, who.isOwner ? ownerNote(await ownerServices(store)) : ""].filter(Boolean).join("\n\n");
   const noteHash = createHash("sha256").update(note).digest("hex");
   if (!events.length) {
-    if (note && chat.noteHash !== noteHash) events.push({ type: "system.message", content: [{ type: "text", text: note }] });
-    if (missed) { events.push({ type: "system.message", content: [{ type: "text", text: missed }] }); chat.quick = []; }
-    events.unshift({ type: "user.message", content: messageContent(b) });
-    // A system.message must follow a user.message in the same request.
+    // One system.message at most per request, and it must follow a user.message.
+    const parts = [note && chat.noteHash !== noteHash ? note : "", carry, missed].filter(Boolean);
+    if (missed) chat.quick = [];
+    events.push({ type: "user.message", content: messageContent(b) });
+    if (parts.length) events.push({ type: "system.message", content: [{ type: "text", text: parts.join("\n\n") }] });
   }
-  const sent = await client.beta.sessions.events.send(session.id, { events });
-  if (events.some((e) => e.type === "system.message")) chat.noteHash = noteHash;
+  return { session, events, chat, spend, started, noteHash };
+}
 
+async function sendComputer(client, store, who, chatKey, P) {
+  const sent = await client.beta.sessions.events.send(P.session.id, { events: P.events });
+  if (P.events.some((e) => e.type === "system.message")) P.chat.noteHash = P.noteHash;
   const job = randomUUID();
   const sentIds = (sent?.data || []).map((e) => e.id).filter(Boolean);
-  chat.lastLane = "computer";
-  await store.setJSON(`job/${job}`, { email: who.email, session: session.id, chatKey, since: started, sent: sentIds });
-  await store.setJSON(chatKey, chat);
-  await spend.save();
-  // Quick answers come back in this same request (no polling wait); longer work hands the app a job to poll.
-  const until = Date.now() + Number(env("QUICK_WAIT_MS") || 7000);
+  P.chat.lastLane = "computer";
+  await store.setJSON(`job/${job}`, { email: who.email, session: P.session.id, chatKey, since: P.started, sent: sentIds });
+  await store.setJSON(chatKey, P.chat);
+  await P.spend.save();
+  return job;
+}
+
+async function handleAsk(b, who) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
+  const chatKey = chatKeyFor(who, b);
+  const before = await store.get(chatKey, { type: "json" }).catch(() => null);
+  if (wantsQuick(b, before)) {
+    const quick = await quickLane(b, who, store, chatKey);
+    if (quick) return quick;
+  }
+  const P = await prepComputer(b, who, client, store, chatKey);
+  if (P.resp) return json(P.resp);
+  const job = await sendComputer(client, store, who, chatKey, P);
+  // A short wait for fast finishes (capped well under Netlify's limit); longer work hands the app a job to poll.
+  const until = Date.now() + Math.min(Number(env("QUICK_WAIT_MS") || 5000), 8000);
   while (Date.now() < until) {
     await new Promise((r) => setTimeout(r, 700));
     const res = await handlePoll({ poll: job }, who);
@@ -529,6 +599,270 @@ async function handleAsk(b, who) {
     if (out?.done) return json({ reply: out.reply, lane: "computer", files: out.files || [] });
   }
   return json({ job });
+}
+
+// ---------- Streaming: the reply arrives word by word as it's written ----------
+// POST {..., stream:true} → newline-delimited JSON:
+//   {"t":"lane","lane":"quick"|"computer"}  {"t":"status","s":"Searching the web…"}  {"t":"text","d":"…"}
+//   {"t":"reset"} (drop the text so far)    {"t":"done","reply":"…","files":[…]}
+//   {"t":"job","job":"…"} (still working after the cap: poll it like before)
+const CONNECT_ASK = () => env("QUICK_BRAIN_URL") || "https://steward-connect.netlify.app/.netlify/functions/steward-ask";
+const TOOL_WORDS = { get_weather: "Checking the weather…", queue_task: "Handing it to the team…", study_book: "Opening the book…",
+  calendar_list: "Checking your calendar…", calendar_create: "Adding it to your calendar…", calendar_change: "Updating your calendar…",
+  inbox_search: "Searching your inbox…", inbox_read: "Reading the email…", email_send: "Sending the email…",
+  send_text: "Sending the text…", place_call: "Placing the call…", call_status: "Checking the call…", update_plan: "Planning…" };
+
+function handleStream(b, who) {
+  const enc = new TextEncoder();
+  let closed = false;
+  let ctl;
+  const send = (o) => { if (!closed) { try { ctl.enqueue(enc.encode(JSON.stringify(o) + "\n")); } catch { closed = true; } } };
+  const body = new ReadableStream({
+    async start(c) {
+      ctl = c;
+      // A heartbeat every few seconds keeps the connection open while he thinks quietly.
+      const beat = setInterval(() => send({ t: "beat" }), 5000);
+      try { await streamTurn(b, who, send); }
+      catch (err) {
+        console.error("stream error", err);
+        const status = err instanceof Anthropic.APIError ? ` (${err.status})` : "";
+        send({ t: "done", reply: `I hit a problem reaching my workspace${status}. Please try again.`, ...(b.debugStream ? { detail: String(err?.message || err).slice(0, 600) } : {}) });
+      }
+      clearInterval(beat);
+      closed = true;
+      try { c.close(); } catch {}
+    },
+    cancel() { closed = true; },
+  });
+  return new Response(body, { headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no" } });
+}
+
+async function streamTurn(b, who, send) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
+  const chatKey = chatKeyFor(who, b);
+  const before = await store.get(chatKey, { type: "json" }).catch(() => null);
+  if (wantsQuick(b, before)) {
+    send({ t: "lane", lane: "quick" });
+    const reply = await streamQuick(b, who, send);
+    if (reply !== null) {
+      await rememberQuickTurn(store, chatKey, b.q, reply).catch(() => {});
+      send({ t: "done", reply });
+      return;
+    }
+    send({ t: "reset" });
+  }
+  send({ t: "lane", lane: "computer" });
+  send({ t: "status", s: "Getting my computer ready…" });
+  const P = await prepComputer(b, who, client, store, chatKey);
+  if (P.resp) { send({ t: "done", reply: P.resp.reply }); return; }
+  await streamComputer(b, who, client, store, chatKey, P, send);
+}
+
+// The quick brain, streamed: steward-connect prepares the request and runs his tools; the words come from here.
+async function streamQuick(b, who, send) {
+  const notes = await quickMemory(b, who);
+  if (notes === null) return null;
+  const headers = { "content-type": "application/json", "x-steward-internal": env("STEWARD_INTERNAL_SECRET") };
+  const base = { q: b.q, token: b.token, name: b.name, persona: b.persona, lang: b.lang, tz: b.tz, tier: b.tier,
+    history: b.history, rules: b.rules, chat: b.chat, context: quickContext(b, notes), attachments: b.attachments };
+  const prepRes = await fetch(CONNECT_ASK(), { method: "POST", headers, body: JSON.stringify({ ...base, streamPrep: true }) }).catch(() => null);
+  const prep = prepRes && prepRes.ok ? await prepRes.json().catch(() => null) : null;
+  if (!prep || !prep.ok) return null;
+  if (prep.reply !== undefined) { send({ t: "text", d: prep.reply }); return prep.reply; }
+
+  for (const req of prep.requests || []) {
+    let bodyReq = { ...req.body, stream: true };
+    let messages = bodyReq.messages.slice();
+    let shown = "";
+    let retried = false;
+    for (let turn = 0; turn < 8; turn++) {
+      const r = await streamMessages({ ...bodyReq, messages }, (d) => { shown += d; send({ t: "text", d }); }, (st) => send({ t: "status", s: st }));
+      if (r.error) {
+        if (r.status === 400 && bodyReq.thinking && /thinking/i.test(r.error)) { delete bodyReq.thinking; turn--; continue; }
+        if (r.status === 400 && bodyReq.output_config && /output_config|effort/i.test(r.error)) { delete bodyReq.output_config; turn--; continue; }
+        if (/credit balance/i.test(r.error)) return "My brain is out of credits right now. Top up the Anthropic account (console.anthropic.com → Plans & Billing) and I'll be straight back.";
+        if (r.status === 404 || r.status === 400) break;   // try the next model
+        return shown || "Had trouble answering just now.";
+      }
+      fetch(CONNECT_ASK(), { method: "POST", headers, body: JSON.stringify({ ...base, streamUsage: { model: req.model, usage: r.usage } }) }).catch(() => {});
+      if (r.stop === "pause_turn") { messages = messages.concat([{ role: "assistant", content: r.content }]); continue; }
+      if (r.stop === "tool_use") {
+        messages = messages.concat([{ role: "assistant", content: r.content }]);
+        const results = [];
+        for (const block of r.content.filter((x) => x.type === "tool_use")) {
+          send({ t: "status", s: TOOL_WORDS[block.name] || "Working on it…" });
+          const tr = await fetch(CONNECT_ASK(), { method: "POST", headers, body: JSON.stringify({ ...base, streamTool: block }) }).then((x) => x.json()).catch(() => null);
+          results.push(tr?.result || { type: "tool_result", tool_use_id: block.id, content: "That tool didn't answer just now.", is_error: true });
+        }
+        if (shown && !/\s$/.test(shown)) { shown += "\n\n"; send({ t: "text", d: "\n\n" }); }
+        messages = messages.concat([{ role: "user", content: results }]);
+        continue;
+      }
+      if (!shown.trim() || r.stop === "refusal") {
+        if (!retried) {
+          retried = true; shown = ""; send({ t: "reset" });
+          bodyReq = { ...bodyReq, system: prep.retrySys };
+          messages = [messages[messages.length - 1]?.role === "user" ? messages[messages.length - 1] : bodyReq.messages[bodyReq.messages.length - 1]];
+          continue;
+        }
+        break;
+      }
+      let reply = shown.trim();
+      if (prep.note) { send({ t: "text", d: "\n\n" + prep.note }); reply += "\n\n" + prep.note; }
+      return reply;
+    }
+    if (shown.trim()) return shown.trim();
+    send({ t: "reset" });
+  }
+  return null;
+}
+
+// One streamed Messages call. Calls onText for each piece of answer text, and rebuilds the full content blocks
+// (thinking, tool calls, search results) so the conversation can carry on after a tool call.
+async function streamMessages(body, onText, onStatus) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": env("ANTHROPIC_API_KEY"), "anthropic-version": "2023-06-01" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    let msg = t; try { msg = JSON.parse(t)?.error?.message || t; } catch {}
+    return { error: String(msg).slice(0, 500), status: res.status };
+  }
+  const blocks = [];
+  const jsonBuf = {};
+  let stop = null;
+  const usage = {};
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+      const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) continue;
+      let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
+      if (ev.type === "message_start") Object.assign(usage, ev.message?.usage || {});
+      else if (ev.type === "content_block_start") {
+        const cb = { ...ev.content_block };
+        if (cb.type === "text") cb.text = cb.text || "";
+        if (cb.type === "thinking") { cb.thinking = cb.thinking || ""; onStatus("Thinking…"); }
+        if (cb.type === "tool_use" || cb.type === "server_tool_use") { jsonBuf[ev.index] = ""; }
+        if (cb.type === "server_tool_use") onStatus(cb.name === "web_search" ? "Searching the web…" : cb.name === "code_execution" ? "Running code…" : "Working…");
+        blocks[ev.index] = cb;
+      } else if (ev.type === "content_block_delta") {
+        const cb = blocks[ev.index]; const d = ev.delta || {};
+        if (!cb) continue;
+        if (d.type === "text_delta") { cb.text += d.text; onText(d.text); }
+        else if (d.type === "thinking_delta") cb.thinking += d.thinking;
+        else if (d.type === "signature_delta") cb.signature = d.signature;
+        else if (d.type === "input_json_delta") jsonBuf[ev.index] += d.partial_json;
+        else if (d.type === "citations_delta") (cb.citations = cb.citations || []).push(d.citation);
+      } else if (ev.type === "content_block_stop") {
+        const cb = blocks[ev.index];
+        if (cb && (cb.type === "tool_use" || cb.type === "server_tool_use")) { try { cb.input = jsonBuf[ev.index] ? JSON.parse(jsonBuf[ev.index]) : {}; } catch { cb.input = {}; } }
+      } else if (ev.type === "message_delta") {
+        stop = ev.delta?.stop_reason || stop;
+        Object.assign(usage, ev.usage || {});
+      } else if (ev.type === "error") {
+        return { error: ev.error?.message || "stream error", status: 500 };
+      }
+    }
+  }
+  return { content: blocks.filter(Boolean), stop, usage };
+}
+
+// His computer, streamed: open the session's live feed first, then send the message, and pass his words on as he writes.
+async function streamComputer(b, who, client, store, chatKey, P, send) {
+  const cap = Math.min(Number(env("STREAM_MAX_MS") || 150000), 600000);
+  const t0 = Date.now();
+  const stream = await client.beta.sessions.events.stream(P.session.id, { event_deltas: ["agent.message"] });
+  const job = await sendComputer(client, store, who, chatKey, P);
+  const sentRec = await store.get(`job/${job}`, { type: "json" });
+  const sent = new Set(sentRec?.sent || []);
+  let ours = sent.size === 0;
+  const previews = new Map();   // event id → text shown so far
+  let reply = "";
+  let wrote = false;
+  const asks = trackAsks();
+  const timer = setTimeout(() => { try { stream.controller.abort(); } catch {} }, cap);
+  let finished = false, failed = false, stopType = "";
+  try {
+    for await (const e of stream) {
+      if (b.debugStream) send({ t: "dbg", type: e.type, keys: Object.keys(e).join(","), ev: e.event?.type, at: Date.now() - t0 });
+      if (sent.has(e.id)) ours = true;
+      if (e.type === "event_start" && e.event?.type === "agent.message") {
+        if (reply && !/\n\n$/.test(reply)) { reply += "\n\n"; send({ t: "text", d: "\n\n" }); }
+        previews.set(e.event.id, "");
+        continue;
+      }
+      if (e.type === "event_delta") {
+        const d = e.delta?.content?.text || "";
+        if (d && previews.has(e.event_id)) { previews.set(e.event_id, previews.get(e.event_id) + d); reply += d; send({ t: "text", d }); }
+        continue;
+      }
+      asks.see(e);
+      if (!ours) continue;
+      if (e.type === "span.model_request_start") send({ t: "status", s: "Thinking…" });
+      if (e.type === "agent.tool_use") { send({ t: "status", s: TOOL_STATUS[e.name] || "Working…" }); if (e.name === "write" || e.name === "edit" || e.name === "bash") wrote = true; }
+      if (e.type === "agent.mcp_tool_use") send({ t: "status", s: `Using ${ALL_OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name}…` });
+      if (e.type === "agent.message") {
+        const full = (e.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
+        const shown = previews.get(e.id);
+        if (shown === undefined) {
+          if (reply && !/\n\n$/.test(reply)) { reply += "\n\n"; send({ t: "text", d: "\n\n" }); }
+          reply += full; send({ t: "text", d: full });
+        } else if (full.startsWith(shown) && full.length > shown.length) {
+          const rest = full.slice(shown.length); reply += rest; send({ t: "text", d: rest });
+        }
+        previews.delete(e.id);
+      }
+      if (asks.open().length) { finished = true; break; }
+      if (e.type === "session.status_terminated") { failed = true; finished = true; break; }
+      if (e.type === "session.status_idle") {
+        stopType = e.stop_reason?.type || "";
+        if (stopType !== "requires_action") { finished = true; break; }
+      }
+    }
+  } catch (err) {
+    if (!(err?.name === "AbortError" || /abort/i.test(String(err?.message)))) throw err;
+  } finally {
+    clearTimeout(timer);
+    try { stream.controller.abort(); } catch {}
+  }
+
+  if (!finished) {
+    // Past the cap: the app keeps polling the job, which finishes the same reply.
+    send({ t: "job", job, partial: reply });
+    return;
+  }
+  const open = asks.open();
+  if (open.length && !failed) {
+    const chat = (await store.get(chatKey, { type: "json" })) || {};
+    chat.askedSince = P.started;
+    await store.setJSON(chatKey, chat);
+    const tail = describeAsks(open);
+    send({ t: "text", d: (reply ? "\n\n" : "") + tail });
+    send({ t: "done", reply: (reply ? reply + "\n\n" : "") + tail });
+    return;
+  }
+  const session = await client.beta.sessions.retrieve(P.session.id).catch(() => null);
+  if (session) { const sp = await spendRecord(store, who); sp.note(session.id, cents(session.usage)); await sp.save(); }
+  let out = reply.trim();
+  const add = (x) => { send({ t: "text", d: (out ? "\n\n" : "") + x }); out = (out ? out + "\n\n" : "") + x; };
+  if (stopType === "budget_reached") add("I stopped here because this month's Steward allowance is used up.");
+  if (failed) add("Something went wrong on my side and this conversation ended. Start a new chat and ask me again.");
+  const tf = Date.now();
+  const files = await sessionFiles(client, { session: P.session.id, since: P.started }, wrote).catch(() => []);
+  if (b.debugStream) send({ t: "dbg", filesMs: Date.now() - tf, wrote, n: files.length });
+  if (files.length) add("**Your files** (tap to open or save):\n" + files.map((f) => `- [${f.name}](${f.url}) (${f.size})`).join("\n"));
+  send({ t: "done", reply: out || "Done.", files, brain: P.chat.model || "", ms: Date.now() - t0 });
 }
 
 // Opening a chat gets Steward's computer ready before the first message, so real work starts sooner.
@@ -544,7 +878,7 @@ async function handleWarm(b, who) {
   const session = await startSession(client, store, who, remaining);
   spend.note(session.id, 0);
   await spend.save();
-  await store.setJSON(chatKey, { ...chat, session: session.id, started: new Date(Date.now() - 2000).toISOString() });
+  await store.setJSON(chatKey, { ...chat, session: session.id, model: session._model, started: new Date(Date.now() - 2000).toISOString() });
   return json({ ok: true, ready: true });
 }
 
@@ -616,7 +950,7 @@ const human = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024
 // Files the agent saved in /mnt/session/outputs/ during this turn.
 async function sessionFiles(client, job, wrote) {
   const since = Date.parse(job.since) || 0;
-  for (let attempt = 0; attempt < (wrote ? 3 : 1); attempt++) {
+  for (let attempt = 0; attempt < (wrote ? 5 : 1); attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 1200));
     const seen = new Map();
     for await (const f of client.beta.files.list({ scope_id: job.session, betas: ["managed-agents-2026-04-01"] })) {
@@ -732,6 +1066,7 @@ export default async (req) => {
   try {
     if (b.poll) return await handlePoll(b, who);
     if (b.warm) return await handleWarm(b, who);
+    if (b.stream && typeof b.q === "string" && b.q.trim()) return handleStream(b, who);
     if (typeof b.q === "string" && b.q.trim()) return await handleAsk(b, who);
     return json({ reply: "Okay." });
   } catch (err) {
