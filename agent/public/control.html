@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Steward Control</title>
+<style>
+:root { --bg:#f6f8fb; --card:#fff; --text:#14202e; --muted:#5b6b7d; --line:#d9e1ea; --accent:#1E5490; --ok:#1f7a45; --warn:#a15c00; --bad:#b3261e; --chip:#eef3f9; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0e141b; --card:#16202b; --text:#e8eef5; --muted:#9db0c4; --line:#2a3846; --accent:#6fa8e8; --ok:#5fd08a; --warn:#f0b35a; --bad:#ff8a80; --chip:#1d2a38; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 -apple-system, system-ui, Inter, sans-serif; }
+header { position:sticky; top:0; background:var(--bg); border-bottom:1px solid var(--line); z-index:2; }
+.top { max-width:860px; margin:0 auto; padding:12px 16px 0; display:flex; align-items:center; gap:10px; }
+.top h1 { font-size:18px; margin:0; flex:1; }
+.top svg { width:26px; height:26px; }
+nav { max-width:860px; margin:0 auto; padding:8px 16px 0; display:flex; gap:4px; overflow-x:auto; scrollbar-width:none; }
+nav button { flex:0 0 auto; border:0; background:none; color:var(--muted); font-weight:600; font-size:14px; padding:8px 10px; border-bottom:2px solid transparent; }
+nav button.on { color:var(--accent); border-color:var(--accent); }
+main { max-width:860px; margin:0 auto; padding:16px 16px 60px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:12px; }
+.row { display:flex; align-items:center; gap:8px; justify-content:space-between; flex-wrap:wrap; }
+h2 { font-size:16px; margin:0; }
+h3 { font-size:14px; margin:12px 0 6px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+.muted { color:var(--muted); font-size:13px; }
+.pill { font-size:12px; font-weight:600; padding:2px 9px; border-radius:999px; background:var(--chip); color:var(--muted); white-space:nowrap; }
+.pill.ok { color:var(--ok); } .pill.warn { color:var(--warn); } .pill.bad { color:var(--bad); }
+ul.ms { list-style:none; padding:0; margin:8px 0 0; }
+ul.ms li { padding:8px 0; border-top:1px solid var(--line); }
+ul.ms li:first-child { border-top:0; }
+a { color:var(--accent); }
+button.act, .btn { font-size:14px; font-weight:600; padding:9px 12px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--text); cursor:pointer; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+input[type=text], input[type=email], input[type=password], input[type=number], textarea { width:100%; font:inherit; font-size:16px; padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
+textarea { min-height:70px; }
+label.sw { display:flex; gap:10px; align-items:flex-start; padding:10px 0; border-top:1px solid var(--line); }
+label.sw:first-of-type { border-top:0; }
+label.sw input { width:22px; height:22px; margin-top:2px; flex:0 0 auto; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+@media (max-width:560px) { .grid2 { grid-template-columns:1fr; } }
+.kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-bottom:12px; }
+@media (max-width:560px) { .kpis { grid-template-columns:repeat(2,1fr); } }
+.kpi { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px; }
+.kpi b { display:block; font-size:20px; }
+.trail { font-family:ui-monospace, Menlo, monospace; font-size:12px; }
+.trail div { padding:6px 0; border-top:1px solid var(--line); word-break:break-word; }
+#login { max-width:420px; margin:40px auto; }
+.hide { display:none !important; }
+#toast { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); background:var(--text); color:var(--bg); padding:10px 16px; border-radius:10px; font-weight:600; display:none; z-index:9; }
+</style>
+</head>
+<body>
+<header class="hide" id="hdr">
+  <div class="top">
+    <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M32 7 L55 15 V34 C55 47 45 56 32 60 C19 56 9 47 9 34 V15 Z" fill="var(--accent)"/><path d="M21 33 l7 7 l15 -18" stroke="#fff" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <h1>Steward Control</h1><span class="muted" id="who"></span>
+  </div>
+  <nav id="tabs"></nav>
+</header>
+
+<div id="login" class="card hide">
+  <h2>Sign in to Steward Control</h2>
+  <p class="muted">Use your Steward account.</p>
+  <p><input id="em" type="email" placeholder="Email" autocomplete="username"></p>
+  <p><input id="pw" type="password" placeholder="Password" autocomplete="current-password"></p>
+  <button class="act primary" id="go" style="width:100%">Sign in</button>
+  <p id="lerr" class="muted"></p>
+</div>
+
+<main id="app" class="hide"></main>
+<div id="toast"></div>
+
+<script>
+const API = "/.netlify/functions/agent-chat";
+const AUTH = "https://steward-connect.netlify.app/.netlify/functions/auth";
+let token = new URLSearchParams(location.hash.slice(1)).get("t") || "";
+try { if (!token) token = localStorage.getItem("steward_token") || ""; else localStorage.setItem("steward_token", token); } catch {}
+if (location.hash.includes("t=")) history.replaceState(null, "", location.pathname + location.search);
+let D = null, tab = "projects";
+try { tab = localStorage.getItem("steward_tab") || "projects"; } catch {}
+const TABS = [["projects","Projects"],["changes","Changes"],["spending","Spending"],["permissions","Permissions"],["trail","Audit trail"],["notes","Brief & lessons"],["health","Health"]];
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+const usd = (c) => "$" + (Number(c || 0) / 100).toFixed(2);
+const when = (t) => t ? new Date(t).toLocaleString([], { month:"short", day:"numeric", hour:"numeric", minute:"2-digit" }) : "";
+const dur = (a, b) => { if (!a || !b) return ""; let s = Math.round((Date.parse(b) - Date.parse(a)) / 1000); const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h ? `${h}h ${m}m` : m ? `${m}m ${s%60}s` : `${s}s`; };
+const link = (e) => /^https?:/.test(e.url) ? `<a href="${esc(e.url)}" target="_blank">${esc(e.label)}</a>` : `${esc(e.label)} <span class="muted">(${esc(e.url)})</span>`;
+function toast(t) { const el = $("#toast"); el.textContent = t; el.style.display = "block"; setTimeout(() => el.style.display = "none", 2500); }
+async function api(body) {
+  const r = await fetch(API, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, ...body }) });
+  const d = await r.json().catch(() => ({}));
+  if (d.auth === false) { showLogin(); throw new Error("signed out"); }
+  return d;
+}
+function showLogin() { $("#login").classList.remove("hide"); $("#app").classList.add("hide"); $("#hdr").classList.add("hide"); }
+$("#go").onclick = async () => {
+  $("#lerr").textContent = "Signing in…";
+  const r = await fetch(AUTH, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "login", email: $("#em").value, password: $("#pw").value }) }).then((x) => x.json()).catch(() => ({}));
+  if (!r.ok) { $("#lerr").textContent = r.error || "Couldn't sign in."; return; }
+  token = r.token; try { localStorage.setItem("steward_token", token); } catch {}
+  $("#login").classList.add("hide"); load();
+};
+async function load() {
+  D = await api({ control: "overview" });
+  if (!D.ok) { $("#app").innerHTML = `<div class="card">${esc(D.error || "Couldn't load.")}</div>`; return; }
+  $("#hdr").classList.remove("hide"); $("#app").classList.remove("hide");
+  $("#who").textContent = D.me.name || D.me.email;
+  $("#tabs").innerHTML = TABS.map(([k, l]) => `<button data-t="${k}" class="${k === tab ? "on" : ""}">${l}</button>`).join("");
+  $("#tabs").querySelectorAll("button").forEach((b) => b.onclick = () => { tab = b.dataset.t; try { localStorage.setItem("steward_tab", tab); } catch {} load(); });
+  render();
+}
+function render() {
+  const a = $("#app");
+  const k = `<div class="kpis">
+    <div class="kpi"><span class="muted">Projects open</span><b>${D.projects.filter((p) => !["done","stopped"].includes(p.status)).length}</b></div>
+    <div class="kpi"><span class="muted">Changes logged</span><b>${D.changes.length}</b></div>
+    <div class="kpi"><span class="muted">Spent this month</span><b>${usd(D.spending.cents)}</b></div>
+    <div class="kpi"><span class="muted">Audit trail</span><b style="color:var(${D.verify.ok ? "--ok" : "--bad"})">${D.verify.ok ? "Intact" : "Broken"}</b></div></div>`;
+  a.innerHTML = k + (VIEWS[tab] || VIEWS.projects)();
+  (BIND[tab] || (() => {}))();
+}
+const msBadge = (s) => s === "done" ? `<span class="pill ok">Done</span>` : s === "doing" ? `<span class="pill warn">Working</span>` : s === "blocked" ? `<span class="pill bad">Needs you</span>` : `<span class="pill">To do</span>`;
+const pBadge = (s) => ({ working:`<span class="pill warn">Working</span>`, "needs-you":`<span class="pill bad">Needs you</span>`, done:`<span class="pill ok">Done</span>`, blocked:`<span class="pill bad">Paused</span>`, stopped:`<span class="pill">Stopped</span>` }[s] || `<span class="pill">${esc(s)}</span>`);
+const VIEWS = {
+  projects: () => !D.projects.length ? `<div class="card"><h2>No projects yet</h2><p class="muted">Tell Steward in any chat: <b>"Own this project until it's done: …"</b>. He plans the milestones, works on his own, leads his Designer and Checker, and shows proof for each milestone here.</p></div>` :
+    D.projects.map((p) => `<div class="card">
+      <div class="row"><h2>${esc(p.title)}</h2>${pBadge(p.status)}</div>
+      <p class="muted">Started ${when(p.startedAt)}${p.finishedAt ? ` · finished ${when(p.finishedAt)} · took ${dur(p.startedAt, p.finishedAt)}` : ""} · ${p.milestones.filter((m) => m.status === "done").length}/${p.milestones.length} milestones · brain: ${esc((p.model || "").replace("claude-", ""))}</p>
+      <h3>Milestones</h3>
+      <ul class="ms">${p.milestones.map((m) => `<li><div class="row"><b>${esc(m.title)}</b>${msBadge(m.status)}</div>
+        <div class="muted">Done when: ${esc(m.done_when)}</div>
+        ${m.startedAt || m.finishedAt ? `<div class="muted">${m.startedAt ? "Started " + when(m.startedAt) : ""}${m.finishedAt ? " · done " + when(m.finishedAt) + (m.startedAt ? " (" + dur(m.startedAt, m.finishedAt) + ")" : "") : ""}</div>` : ""}
+        ${(m.evidence || []).length ? `<div>Proof: ${m.evidence.map(link).join(" · ")}</div>` : ""}${m.note ? `<div class="muted">${esc(m.note)}</div>` : ""}</li>`).join("")}</ul>
+      ${(p.steps || []).length ? `<details><summary class="muted">What Steward did (${p.steps.length} steps)</summary><ul class="ms">${p.steps.slice(-40).map((s) => `<li><span class="muted">${when(s.at)}</span> ${esc(s.text)}</li>`).join("")}</ul></details>` : ""}
+      ${(p.evaluations || []).length ? `<details><summary class="muted">Independent grading (${p.evaluations.length})</summary><ul class="ms">${p.evaluations.map((e) => `<li><b>Round ${e.iteration + 1}: ${esc(e.result)}</b><div class="muted">${esc(e.explanation)}</div></li>`).join("")}</ul></details>` : ""}
+      ${(p.files || []).length ? `<h3>Files</h3>${p.files.map((f) => `<div><a href="${esc(f.url)}" target="_blank">${esc(f.name)}</a> <span class="muted">${esc(f.size || "")}</span></div>`).join("")}` : ""}
+      ${(p.thread || []).length ? `<h3>Your messages</h3>${p.thread.slice(-6).map((t) => `<div class="muted">${when(t.at)} — ${esc(t.text)}</div>`).join("")}` : ""}
+      ${["done","stopped"].includes(p.status) ? "" : `<h3>Talk to Steward about it</h3>
+      <textarea data-msg="${p.id}" placeholder="A change, an answer, or 'allow' / 'deny' for what he asked"></textarea>
+      <div class="row" style="margin-top:8px;justify-content:flex-start">
+        <button class="act primary" data-send="${p.id}">Send</button>
+        ${p.status === "needs-you" ? `<button class="act" data-allow="${p.id}">Allow</button><button class="act" data-deny="${p.id}">Deny</button><button class="act" data-done="${p.id}">Looks good — mark done</button>` : ""}
+        <button class="act" data-stop="${p.id}">Stop project</button></div>`}
+    </div>`).join(""),
+  changes: () => !D.changes.length ? `<div class="card"><h2>No changes yet</h2><p class="muted">Every time Steward changes something live — a website, an account, a setting — it shows up here first as a plan, then with proof, and with an Undo button.</p></div>` :
+    D.changes.map((c) => `<div class="card"><div class="row"><h2>${esc(c.what)}</h2><span class="pill ${c.status === "done" ? "ok" : c.status === "undone" ? "" : c.status === "failed" ? "bad" : "warn"}">${esc(c.status)}</span></div>
+      <p class="muted">${esc(c.where)} · ${when(c.at)}</p>
+      ${c.before ? `<div><b>Before:</b> ${esc(c.before)}</div>` : ""}${c.after ? `<div><b>After:</b> ${esc(c.after)}</div>` : ""}
+      <div><b>Undo plan:</b> ${esc(c.undo)}</div>
+      ${(c.proof || []).length ? `<div><b>Proof:</b> ${c.proof.map(link).join(" · ")}</div>` : ""}
+      ${["done","failed","planned"].includes(c.status) ? `<p><button class="act" data-undo="${c.id}">Undo this change</button></p>` : ""}</div>`).join(""),
+  spending: () => { const s = D.grants.spend; return `<div class="card"><div class="row"><h2>This month</h2><span class="pill ${s.on ? "ok" : ""}">${s.on ? "Spending on" : "Spending off"}</span></div>
+      <p>${usd(D.spending.cents)} of ${usd(s.per_month)} used · up to ${usd(s.per_purchase)} a purchase · you approve anything over ${usd(s.auto_approve_under)}</p>
+      <p class="muted">Steward never sees a card number. Each purchase gets a one-time spending token for that seller and amount only; it expires in an hour. Change the limits in Permissions.</p></div>
+      <div class="card"><h2>Purchases</h2>${(D.spending.items || []).length ? `<ul class="ms">${D.spending.items.slice().reverse().map((i) => `<li><div class="row"><b>${esc(i.item)}</b><span>${usd(i.cents)}</span></div><div class="muted">${esc(i.merchant)} · ${when(i.at)}</div></li>`).join("")}</ul>` : `<p class="muted">None this month.</p>`}</div>
+      <div class="card"><h2>Steward's own running cost</h2><p>${usd(D.allowance.used)} of your ${usd(D.allowance.cap)} monthly allowance.</p></div>`; },
+  permissions: () => { const g = D.grants, s = g.spend; return `<div class="card"><h2>Your permission form</h2>
+      <p class="muted">One form covers Steward and every helper on his team. It's enforced on Steward's server: anything outside it is refused, whatever is said in chat. Last signed: ${g.signedAt ? esc(g.signedName) + ", " + when(g.signedAt) : "not yet"}.</p>
+      <label class="sw"><input type="checkbox" id="g_projects" ${g.projects ? "checked" : ""}><span><b>Own projects until they're done</b><br><span class="muted">He plans milestones, keeps working on his own, and shows proof for each.</span></span></label>
+      <label class="sw"><input type="checkbox" id="g_team" ${g.team ? "checked" : ""}><span><b>Lead a team</b><br><span class="muted">A Designer makes, a Checker verifies, Steward leads. Same rules for all.</span></span></label>
+      <label class="sw"><input type="checkbox" id="g_make_changes" ${g.make_changes ? "checked" : ""}><span><b>Change live things</b><br><span class="muted">Websites, accounts, settings. Each change is planned, proven and undoable here. Off = he asks every time.</span></span></label>
+      <label class="sw"><input type="checkbox" id="g_browser_use" ${g.browser_use ? "checked" : ""}><span><b>Work in websites in his own browser</b><br><span class="muted">For tools with no API. When a site needs your sign-in, you sign in yourself on a live view; he never sees your password.</span></span></label>
+      <p><b>Sites he may ask you to sign in to</b><br><span class="muted">Comma-separated, like app.netlify.com, wix.com. Use * for any (he still asks each time).</span><input type="text" id="g_signin" value="${esc(g.signin_services.join(", "))}"></p>
+      </div>
+      <div class="card"><h2>Spending</h2>
+      <label class="sw"><input type="checkbox" id="s_on" ${s.on ? "checked" : ""}><span><b>Let Steward buy things within these limits</b></span></label>
+      <div class="grid2"><p>Per purchase ($)<input type="number" min="0" step="1" id="s_pp" value="${s.per_purchase / 100}"></p><p>Per month ($)<input type="number" min="0" step="1" id="s_pm" value="${s.per_month / 100}"></p></div>
+      <p>Ask me first for anything over ($)<input type="number" min="0" step="1" id="s_auto" value="${s.auto_approve_under / 100}"></p>
+      <p>Only these sellers (optional)<input type="text" id="s_merch" value="${esc(s.merchants.join(", "))}" placeholder="amazon.com, namecheap.com"></p>
+      <details><summary class="muted">Pay from your own Stripe (optional)</summary>
+        <p class="muted">With Stripe Issuing on your Stripe account, sellers that accept agent payments are paid from a single-use virtual card capped at the approved amount, through a Stripe shared payment token. Everyone else: you pay on the live view yourself.</p>
+        <p>Stripe restricted key ${s.stripe ? `<span class="pill ok">saved</span>` : ""}<input type="password" id="s_key" placeholder="rk_live_… (leave empty to keep)"></p>
+        <p>Issuing cardholder id<input type="text" id="s_holder" value="${esc(s.cardholder || "")}" placeholder="ich_…"></p></details>
+      </div>
+      <div class="card"><p>Sign as<input type="text" id="g_name" value="${esc(D.me.name || "")}"></p><button class="act primary" id="saveG" style="width:100%">Sign and save</button></div>`; },
+  trail: () => `<div class="card"><div class="row"><h2>Audit trail</h2><span class="pill ${D.verify.ok ? "ok" : "bad"}">${D.verify.ok ? `Intact · ${D.verify.n} entries` : "Broken at " + esc(D.verify.n) + ": " + esc(D.verify.why)}</span></div>
+      <p class="muted">Every action, permission change, purchase, sign-in and change is written here. Each entry carries the fingerprint of the one before, so any edit or deletion shows up as broken.</p>
+      <div class="trail">${D.audit.map((e) => `<div><b>${esc(e.kind)}</b> <span class="muted">#${e.n} · ${when(e.at)}</span><br>${esc(JSON.stringify(e.detail)).slice(0, 400)}</div>`).join("") || `<div class="muted">Nothing yet.</div>`}</div></div>`,
+  notes: () => { const b = D.brief; return `<div class="card"><h2>Your brief</h2><p class="muted">What Steward keeps in mind about what you want. He updates it from your own words.</p>
+      ${["goals","taste","constraints","tried"].map((k) => `<h3>${k}</h3>${(b[k] || []).length ? `<ul>${b[k].map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : `<p class="muted">Nothing yet.</p>`}`).join("")}</div>
+      <div class="card"><h2>Lessons from your corrections</h2><p class="muted">When you correct him, he keeps the rule and follows it in every chat.</p>
+      ${D.lessons.length ? `<ul class="ms">${D.lessons.slice().reverse().map((l) => `<li><div class="row"><span>${esc(l.lesson)}</span><button class="act" data-forget="${esc(l.lesson)}">Forget</button></div><div class="muted">${when(l.at)}</div></li>`).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>
+      <div class="card"><h2>Promises</h2>${D.promises.length ? `<ul class="ms">${D.promises.slice().reverse().map((p) => `<li><div class="row"><span>${esc(p.promise)}</span><span class="pill ${p.status === "kept" ? "ok" : p.status === "missed" ? "bad" : "warn"}">${esc(p.status)}</span></div><div class="muted">Check by ${esc(p.check_by)}${p.how ? " · " + esc(p.how) : ""}</div></li>`).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>`; },
+  health: () => `<div class="card"><h2>Watched websites</h2><p class="muted">The watchdog checks these every 10 minutes and tells you and Steward the moment one goes down.</p>
+      ${D.watch.length ? `<ul class="ms">${D.watch.map((w) => `<li><div class="row"><span><b>${esc(w.name)}</b> <span class="muted">${esc(w.url)}</span></span><span class="pill ${w.status === "ok" ? "ok" : w.status === "down" ? "bad" : ""}">${esc(w.status)}${w.code ? " " + w.code : ""}</span></div><div class="muted">${w.lastCheck ? "Checked " + when(w.lastCheck) + (w.ms ? " · " + w.ms + " ms" : "") : "First check soon"}</div></li>`).join("")}</ul>` : `<p class="muted">None yet.</p>`}
+      <div class="row" style="margin-top:8px"><input type="text" id="w_url" placeholder="https://yoursite.com" style="flex:1"><button class="act" id="w_add">Watch it</button></div></div>
+      <div class="card"><div class="row"><h2>Self-test</h2>${D.tests ? `<span class="pill ${D.tests.ok ? "ok" : "bad"}">${D.tests.passed}/${D.tests.total} passed</span>` : ""}</div>
+      <p class="muted">Every day Steward tests his own guardrails: spending caps, one-time tokens, allowed sellers, permission refusals, proof on milestones, sign-in links and the audit trail. ${D.tests ? "Last run " + when(D.tests.at) + "." : ""}</p>
+      ${D.tests?.results ? `<ul class="ms">${D.tests.results.map((r) => `<li><div class="row"><span>${esc(r.name)}</span><span class="pill ${r.ok ? "ok" : "bad"}">${r.ok ? "pass" : "FAIL"}</span></div>${r.detail ? `<div class="muted">${esc(r.detail)}</div>` : ""}</li>`).join("")}</ul>` : ""}
+      ${D.me.isOwner ? `<button class="act" id="runT">Run the self-test now</button>` : ""}</div>`,
+};
+const BIND = {
+  projects: () => {
+    document.querySelectorAll("[data-send]").forEach((b) => b.onclick = async () => { const id = b.dataset.send, t = document.querySelector(`[data-msg="${id}"]`).value.trim(); if (!t) return; const r = await api({ control: "projectMsg", id, text: t }); toast(r.ok ? "Sent to Steward" : r.error); load(); });
+    document.querySelectorAll("[data-allow]").forEach((b) => b.onclick = async () => { const r = await api({ control: "projectAnswer", id: b.dataset.allow, text: "allow" }); toast(r.ok ? "Allowed" : r.error); load(); });
+    document.querySelectorAll("[data-deny]").forEach((b) => b.onclick = async () => { const r = await api({ control: "projectAnswer", id: b.dataset.deny, text: "deny" }); toast(r.ok ? "Denied" : r.error); load(); });
+    document.querySelectorAll("[data-done]").forEach((b) => b.onclick = async () => { await api({ control: "projectDone", id: b.dataset.done }); toast("Marked done"); load(); });
+    document.querySelectorAll("[data-stop]").forEach((b) => b.onclick = async () => { if (!confirm("Stop this project?")) return; await api({ control: "projectStop", id: b.dataset.stop }); toast("Stopped"); load(); });
+  },
+  changes: () => document.querySelectorAll("[data-undo]").forEach((b) => b.onclick = async () => { if (!confirm("Ask Steward to undo this change now?")) return; const r = await api({ control: "undo", id: b.dataset.undo }); toast(r.ok ? "Steward is undoing it — you'll get a message" : r.error); load(); }),
+  permissions: () => $("#saveG").onclick = async () => {
+    const n = (id) => Math.round(Number($(id).value || 0) * 100);
+    const grants = { projects: $("#g_projects").checked, team: $("#g_team").checked, make_changes: $("#g_make_changes").checked, browser_use: $("#g_browser_use").checked,
+      signin_services: $("#g_signin").value, spend: { on: $("#s_on").checked, per_purchase: n("#s_pp"), per_month: n("#s_pm"), auto_approve_under: n("#s_auto"), merchants: $("#s_merch").value,
+      ...($("#s_key").value.trim() ? { stripe_key: $("#s_key").value.trim() } : {}), cardholder: $("#s_holder").value.trim() } };
+    const r = await api({ control: "grants", grants, signedName: $("#g_name").value.trim() });
+    toast(r.ok ? "Signed and saved" : r.error || "Couldn't save"); load();
+  },
+  notes: () => document.querySelectorAll("[data-forget]").forEach((b) => b.onclick = async () => { await api({ control: "forgetLesson", lesson: b.dataset.forget }); load(); }),
+  health: () => {
+    $("#w_add").onclick = async () => { const r = await api({ control: "watch", url: $("#w_url").value.trim() }); toast(r.text || r.error); load(); };
+    if ($("#runT")) $("#runT").onclick = async () => { toast("Running…"); const r = await api({ control: "runTests" }); toast(r.ok ? `${r.tests.passed}/${r.tests.total} passed` : r.error); load(); };
+  },
+};
+if (token) load().catch(() => {}); else showLogin();
+</script>
+</body>
+</html>

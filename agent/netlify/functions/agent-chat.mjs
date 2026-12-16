@@ -32,6 +32,9 @@
 import Anthropic, { toFile } from "@anthropic-ai/sdk";
 import { getStore } from "@netlify/blobs";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import * as ops from "../lib/ops.mjs";
+import { File as NodeFile } from "node:buffer";
+if (!globalThis.File) globalThis.File = NodeFile;   // file uploads (skills) need File on older Node runtimes
 
 const AUTH_URL = "https://steward-connect.netlify.app/.netlify/functions/auth";
 const GH_OWNER = "kingdombuildingbibleapp-crypto";
@@ -144,7 +147,7 @@ function capFor(plan) {
 
 // Monthly spend: for each session, its cost when first seen this month (base) and its latest cost.
 async function spendRecord(store, who) {
-  const key = `spend/${userKey(who.email)}/${month()}`;
+  const key = `spend/${who.u || userKey(who.email)}/${month()}`;
   const rec = (await store.get(key, { type: "json" })) || { sessions: {} };
   const spent = () => Object.values(rec.sessions).reduce((t, s) => t + Math.max(0, s.last - s.base), 0);
   const note = (id, cost) => {
@@ -303,10 +306,12 @@ async function startSession(client, store, who, remaining, opts = {}) {
     model: { id: opts.model || EVERYDAY_MODEL(), effort: env("STEWARD_EFFORT") || "medium" },
     ...(skills ? { skills } : {}),
   };
+  params.agent.tools = [AGENT_TOOLSET, ...ops.OPS_TOOLS];
+  if (opts.title) params.title = opts.title;
   if (who.isOwner) {
     OWNER_MCP = (await ownerServices(store)).mcp;
     if (OWNER_MCP.length) params.agent.mcp_servers = OWNER_MCP.map((m) => ({ type: "url", name: m.name, url: m.url }));
-    params.agent.tools = [AGENT_TOOLSET, INSTALL_TOOL, ...OWNER_MCP.map((m) => ({
+    params.agent.tools = [AGENT_TOOLSET, INSTALL_TOOL, ...ops.OPS_TOOLS, ...OWNER_MCP.map((m) => ({
       type: "mcp_toolset",
       mcp_server_name: m.name,
       default_config: { enabled: true, permission_policy: { type: "always_ask" } },
@@ -356,8 +361,11 @@ async function startSession(client, store, who, remaining, opts = {}) {
 function trackAsks() {
   const asks = new Map();
   const answered = new Set();
+  const opsUses = new Map();
   return {
+    opsPending: () => [...opsUses.values()].filter((e) => !answered.has(e.id)),
     see(e) {
+      if (e.type === "agent.custom_tool_use" && ops.OPS_NAMES.has(e.name)) opsUses.set(e.id, e);
       if ((e.type === "agent.mcp_tool_use" || e.type === "agent.tool_use") && e.evaluated_permission === "ask") asks.set(e.id, e);
       if (e.type === "agent.custom_tool_use" && e.name === "install_skill") asks.set(e.id, e);
       if (e.type === "user.tool_confirmation") answered.add(e.tool_use_id);
@@ -366,16 +374,41 @@ function trackAsks() {
     open: () => [...asks.values()].filter((e) => !answered.has(e.id)),
   };
 }
-async function pendingAsks(client, sessionId, since) {
+async function pendingAsks(client, sessionId, since, ctx) {
   const t = trackAsks();
   for await (const e of client.beta.sessions.events.list(sessionId, { "created_at[gte]": since })) t.see(e);
-  return t.open();
+  const opsAsks = ctx ? await settleOps(client, sessionId, t.opsPending(), ctx) : [];
+  return [...t.open(), ...opsAsks.map((a) => ({ ...a.e, _ask: a.text }))];
 }
 
+// Runs Steward's steward_* tool calls on the server (permission form enforced) and answers them.
+// Ones that need the person's yes (a purchase, a sign-in) come back as asks for the chat.
+async function settleOps(client, sessionId, pending, ctx) {
+  const asks = [];
+  const results = [];
+  for (const e of pending) {
+    let rec = await ops.getJ(`ran/${e.id}`);
+    if (!rec) {
+      const r = await ops.runOpsTool({ ...ctx, session: sessionId }, e.name, e.input || {}).catch((err) => ({ text: `That didn't work: ${err?.message || err}`, error: true }));
+      rec = r.ask ? { ask: r.ask.text } : { result: { content: [{ type: "text", text: r.text }], ...(r.error ? { is_error: true } : {}) } };
+      await ops.setJ(`ran/${e.id}`, rec);
+    }
+    if (rec.ask) asks.push({ e, text: rec.ask });
+    else if (!rec.sent) {
+      results.push({ type: "user.custom_tool_result", custom_tool_use_id: e.id, ...rec.result });
+      rec.sent = true;
+      await ops.setJ(`ran/${e.id}`, rec);
+    }
+  }
+  if (results.length) await client.beta.sessions.events.send(sessionId, { events: results }).catch((err) => console.error("ops result", err?.message));
+  return asks;
+}
+const opsCtx = (who, b) => ({ u: userKey(who.email), isOwner: who.isOwner, chat: String(b?.chat || "") });
+
 function describeAsks(asks) {
-  const installs = asks.filter((e) => e.type === "agent.custom_tool_use");
+  const installs = asks.filter((e) => e.type === "agent.custom_tool_use" && !e._ask);
   const services = asks.filter((e) => e.type !== "agent.custom_tool_use");
-  const parts = [];
+  const parts = asks.filter((e) => e._ask).map((e) => e._ask);
   for (const e of installs) {
     const i = e.input || {};
     const files = (Array.isArray(i.files) ? i.files : []).map((f) => `${f.path} (${Math.ceil(String(f.content || "").length / 1024)} KB)`).join(", ");
@@ -442,7 +475,7 @@ async function quickMemory(b, who) {
     return saved === false ? null : notes;
   } catch { return ""; }
 }
-const quickContext = (b, notes) => [b.context, LANE_NOTE, notes ? "Your saved notes about this person:\n" + notes : ""].filter(Boolean).join("\n\n");
+const quickContext = (b, notes) => [b.context, LANE_NOTE, notes ? "Your saved notes about this person:\n" + notes : "", b._ops || ""].filter(Boolean).join("\n\n");
 async function rememberQuickTurn(store, chatKey, q, a) {
   const chat = (await store.get(chatKey, { type: "json" })) || {};
   chat.quick = [...(chat.quick || []), { q: String(q).slice(0, 2000), a: String(a).slice(0, 3000) }].slice(-12);
@@ -512,7 +545,7 @@ async function prepComputer(b, who, client, store, chatKey) {
 
   // A real build or debugging job in an everyday chat moves to the build brain, with this chat's files brought along.
   if (session && hard && chat.model && chat.model !== BUILD_MODEL()) {
-    const open = await pendingAsks(client, session.id, chat.askedSince || chat.started || started).catch(() => []);
+    const open = await pendingAsks(client, session.id, chat.askedSince || chat.started || started, opsCtx(who, b)).catch(() => []);
     if (!open.length) {
       const earlier = await sessionFiles(client, { session: session.id, since: "1970-01-01T00:00:00Z" }, false).catch(() => []);
       const ids = earlier.map((f) => ({ id: new URL(f.url).searchParams.get("f"), name: f.name })).filter((f) => f.id);
@@ -531,12 +564,14 @@ async function prepComputer(b, who, client, store, chatKey) {
     if (Number(session.budget?.max_list_cost?.amount) !== target) {
       await client.beta.sessions.update(session.id, { budget: { type: "limit", max_list_cost: { currency: "USD", amount: String(target) } } });
     }
-    const open = await pendingAsks(client, session.id, chat.askedSince || chat.started || started);
+    const open = await pendingAsks(client, session.id, chat.askedSince || chat.started || started, opsCtx(who, b));
     if (open.length) {
       const said = String(b.q).trim().toLowerCase();
       const allow = /^(allow|yes|yeah|yep|ok|okay|sure|go ahead|approve|do it|y)\b/.test(said);
       for (const e of open) {
-        if (e.type === "agent.custom_tool_use") {
+        if (e._ask) {
+          events.push({ type: "user.custom_tool_result", custom_tool_use_id: e.id, ...(await ops.answerOpsAsk(opsCtx(who, b), e, allow)) });
+        } else if (e.type === "agent.custom_tool_use") {
           events.push({ type: "user.custom_tool_result", custom_tool_use_id: e.id, ...(await answerInstall(client, store, e, allow && who.isOwner)) });
         } else {
           events.push(allow
@@ -556,7 +591,7 @@ async function prepComputer(b, who, client, store, chatKey) {
   const missed = quickTurns.length
     ? "Earlier in this chat (answered quickly, outside this workspace):\n" + quickTurns.map((x) => `Person: ${x.q}\nSteward: ${x.a}`).join("\n\n")
     : "";
-  const note = [settingsNote(b, who), FILES_NOTE, who.isOwner ? ownerNote(await ownerServices(store)) : ""].filter(Boolean).join("\n\n");
+  const note = [settingsNote(b, who), FILES_NOTE, b._ops || "", who.isOwner ? ownerNote(await ownerServices(store)) : ""].filter(Boolean).join("\n\n");
   const noteHash = createHash("sha256").update(note).digest("hex");
   if (!events.length) {
     // One system.message at most per request, and it must follow a user.message.
@@ -565,7 +600,7 @@ async function prepComputer(b, who, client, store, chatKey) {
     events.push({ type: "user.message", content: messageContent(b) });
     if (parts.length) events.push({ type: "system.message", content: [{ type: "text", text: parts.join("\n\n") }] });
   }
-  return { session, events, chat, spend, started, noteHash };
+  return { session, events, chat, spend, started, noteHash, clientChat: String(b.chat || "") };
 }
 
 async function sendComputer(client, store, who, chatKey, P) {
@@ -574,7 +609,7 @@ async function sendComputer(client, store, who, chatKey, P) {
   const job = randomUUID();
   const sentIds = (sent?.data || []).map((e) => e.id).filter(Boolean);
   P.chat.lastLane = "computer";
-  await store.setJSON(`job/${job}`, { email: who.email, session: P.session.id, chatKey, since: P.started, sent: sentIds });
+  await store.setJSON(`job/${job}`, { email: who.email, session: P.session.id, chatKey, since: P.started, sent: sentIds, chat: P.clientChat || "" });
   await store.setJSON(chatKey, P.chat);
   await P.spend.save();
   return job;
@@ -585,6 +620,11 @@ async function handleAsk(b, who) {
   const store = getStore({ name: "agent-chat", consistency: "strong" });
   const chatKey = chatKeyFor(who, b);
   const before = await store.get(chatKey, { type: "json" }).catch(() => null);
+  b._ops = await ops.opsContext(userKey(who.email), who.isOwner).catch(() => "");
+  learnFromCorrection(client, who, b).catch(() => {});
+  const toProject = await replyToProject(b, who, client, store, before);
+  if (toProject) return json({ reply: toProject, lane: "computer" });
+  if (wantsProject(b)) return json({ reply: await startProject(b, who, client, store), lane: "computer" });
   if (wantsQuick(b, before)) {
     const quick = await quickLane(b, who, store, chatKey);
     if (quick) return quick;
@@ -643,7 +683,23 @@ async function streamTurn(b, who, send) {
   const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
   const store = getStore({ name: "agent-chat", consistency: "strong" });
   const chatKey = chatKeyFor(who, b);
-  const before = await store.get(chatKey, { type: "json" }).catch(() => null);
+  const [before, opsText] = await Promise.all([store.get(chatKey, { type: "json" }).catch(() => null), ops.opsContext(userKey(who.email), who.isOwner).catch(() => "")]);
+  b._ops = opsText;
+  const learning = learnFromCorrection(client, who, b);
+  try { await streamTurnInner(b, who, send, client, store, chatKey, before); }
+  finally { await learning; }
+}
+async function streamTurnInner(b, who, send, client, store, chatKey, before) {
+  const toProject = await replyToProject(b, who, client, store, before);
+  if (toProject) { send({ t: "lane", lane: "computer" }); send({ t: "text", d: toProject }); send({ t: "done", reply: toProject }); return; }
+  if (wantsProject(b)) {
+    send({ t: "lane", lane: "computer" });
+    send({ t: "status", s: "Planning the milestones…" });
+    const reply = await startProject(b, who, client, store);
+    send({ t: "text", d: reply });
+    send({ t: "done", reply });
+    return;
+  }
   if (wantsQuick(b, before)) {
     send({ t: "lane", lane: "quick" });
     const reply = await streamQuick(b, who, send);
@@ -793,6 +849,7 @@ async function streamComputer(b, who, client, store, chatKey, P, send) {
   let reply = "";
   let wrote = false;
   const asks = trackAsks();
+  const opsAsks = [];
   const timer = setTimeout(() => { try { stream.controller.abort(); } catch {} }, cap);
   let finished = false, failed = false, stopType = "";
   try {
@@ -811,6 +868,11 @@ async function streamComputer(b, who, client, store, chatKey, P, send) {
       }
       asks.see(e);
       if (!ours) continue;
+      if (e.type === "agent.custom_tool_use" && ops.OPS_NAMES.has(e.name)) {
+        send({ t: "status", s: OPS_STATUS[e.name] || "Working…" });
+        const got = await settleOps(client, P.session.id, [e], opsCtx(who, b));
+        for (const a of got) opsAsks.push({ ...a.e, _ask: a.text });
+      }
       if (e.type === "span.model_request_start") send({ t: "status", s: "Thinking…" });
       if (e.type === "agent.tool_use") { send({ t: "status", s: TOOL_STATUS[e.name] || "Working…" }); if (e.name === "write" || e.name === "edit" || e.name === "bash") wrote = true; }
       if (e.type === "agent.mcp_tool_use") send({ t: "status", s: `Using ${ALL_OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name}…` });
@@ -825,7 +887,7 @@ async function streamComputer(b, who, client, store, chatKey, P, send) {
         }
         previews.delete(e.id);
       }
-      if (asks.open().length) { finished = true; break; }
+      if (asks.open().length || opsAsks.length) { finished = true; break; }
       if (e.type === "session.status_terminated") { failed = true; finished = true; break; }
       if (e.type === "session.status_idle") {
         stopType = e.stop_reason?.type || "";
@@ -844,7 +906,7 @@ async function streamComputer(b, who, client, store, chatKey, P, send) {
     send({ t: "job", job, partial: reply });
     return;
   }
-  const open = asks.open();
+  const open = [...asks.open(), ...opsAsks];
   if (open.length && !failed) {
     const chat = (await store.get(chatKey, { type: "json" })) || {};
     chat.askedSince = P.started;
@@ -917,8 +979,9 @@ async function handlePoll(b, who) {
   await spend.save();
 
   const stop = idle?.stop_reason?.type;
+  const opsAsks = (await settleOps(client, job.session, asks.opsPending(), { u: userKey(who.email), isOwner: who.isOwner, chat: job.chat || "" })).map((a) => ({ ...a.e, _ask: a.text }));
   // With async tools a session can stay "running" while a call waits for the person, so check asks first.
-  const open = asks.open();
+  const open = [...asks.open(), ...opsAsks];
   if (open.length && !failed) {
     const chat = (await store.get(job.chatKey, { type: "json" })) || {};
     chat.askedSince = job.since;
@@ -940,6 +1003,9 @@ async function handlePoll(b, who) {
   return json({ done: true, reply: reply || "Done.", files });
 }
 
+const OPS_STATUS = { steward_project: "Updating the project receipt…", steward_record_change: "Recording the change…", steward_promise: "Noting the promise…",
+  steward_brief: "Updating your brief…", steward_learn: "Learning from that…", steward_watch_site: "Setting up the watchdog…", steward_request_signin: "Getting a sign-in ready…",
+  steward_request_purchase: "Checking your spending limits…", steward_redeem_token: "Preparing the payment…", steward_permissions: "Checking your permissions…" };
 const TOOL_STATUS = { bash: "Running code…", write: "Writing a file…", edit: "Editing a file…", read: "Reading…",
   glob: "Looking through files…", grep: "Searching files…", web_search: "Searching the web…", web_fetch: "Reading a web page…" };
 
@@ -1043,17 +1109,432 @@ async function handleServices(b) {
   return json({ ok: failed.length === 0, saved: done, failed, connected });
 }
 
+
+// ---------- Learning from corrections ----------
+const CORRECTION = /^(no\b|nope|not (what|like|quite)|that'?s (wrong|not|incorrect)|wrong\b|incorrect|i (said|meant|asked|wanted)|actually\b|instead\b|don'?t (do|use|say|call|make|put|add|send)|stop (doing|saying|using|calling)|please don'?t|never\b|you (forgot|missed|keep|didn'?t))|\b(next time|from now on|in future|i prefer|i'?d rather)\b/i;
+async function learnFromCorrection(client, who, b) {
+  const q = String(b.q || "").trim();
+  const prev = [...(Array.isArray(b.history) ? b.history : [])].reverse().find((m) => m.role === "assistant");
+  if (!prev || !CORRECTION.test(q) || q.length > 2000) return;
+  try {
+    const r = await client.messages.create({ model: "claude-haiku-5-5", max_tokens: 120,
+      system: "You turn a person's correction of their assistant into one lasting rule the assistant should follow from now on, written as an instruction to the assistant, under 25 words. If the message isn't a lasting preference or correction (a one-off change, a new request, small talk), answer exactly NONE.",
+      messages: [{ role: "user", content: `Assistant said:\n${String(prev.content || "").slice(0, 1500)}\n\nPerson replied:\n${q}` }] });
+    const lesson = (r.content || []).filter((c) => c.type === "text").map((c) => c.text).join("").trim();
+    await ops.addLesson(userKey(who.email), lesson, "correction");
+  } catch (err) { console.error("learn", err?.message); }
+}
+
+// ---------- Projects: "own this until it's done" ----------
+const OWN = /\b(own (this|the|my|that)?\s*(project|job|thing|build)?\s*(until|till|til)|until (it'?s|its|it is) (done|finished|complete)|see (it|this) through|take (this|it) on (until|till)|start a project|new project:|own this project)\b/i;
+const wantsProject = (b) => OWN.test(String(b.q || "")) && String(b.q || "").length > 25;
+
+async function planMilestones(client, q, history) {
+  const ctx = (Array.isArray(history) ? history : []).slice(-6).map((m) => `${m.role}: ${String(m.content || "").slice(0, 600)}`).join("\n");
+  const r = await client.messages.create({ model: "claude-sonnet-5-5", max_tokens: 900,
+    system: "You plan projects for Steward, an assistant that owns a project until it's done. Reply with JSON only: {\"title\": short title, \"milestones\": [{\"title\": short, \"done_when\": one concrete, checkable condition with the evidence that proves it}]}. 3 to 7 milestones, in order. The last milestone is the person confirming they're happy.",
+    messages: [{ role: "user", content: (ctx ? `Conversation so far:\n${ctx}\n\n` : "") + `Project: ${String(q).slice(0, 4000)}` }] });
+  const txt = (r.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
+  const m = txt.match(/\{[\s\S]*\}/);
+  const plan = m ? JSON.parse(m[0]) : null;
+  if (!plan?.milestones?.length) throw new Error("no plan");
+  return { title: String(plan.title || "Project").slice(0, 120), milestones: plan.milestones.slice(0, 10).map((x) => ({ title: String(x.title).slice(0, 200), done_when: String(x.done_when || "").slice(0, 400), status: "todo", evidence: [] })) };
+}
+
+const PROJECT_NOTE = (p) => `You OWN this project until it's done: project_id ${p.id}, "${p.title}". You keep working, across as many turns as it takes, until every milestone is met with proof. Milestones:\n${p.milestones.map((m, i) => `${i + 1}. ${m.title} — done when: ${m.done_when}`).join("\n")}\nAs you go: steward_project action "start" when you begin a milestone, "step" for notable work, "done" with evidence when it's met, "blocked" (with what you need) when only they can unblock it. Lead the team: hand design work to Designer and have Checker verify each milestone before you mark it done. Record every live change with steward_record_change (plan → done with proof). The last milestone is their confirmation: when everything else is done, summarize the receipt and ask if it's just what they wanted.`;
+
+async function startProject(b, who, client, store) {
+  const u = userKey(who.email);
+  const g = await ops.grantsFor(u, who.isOwner);
+  if (!g.projects) return "Taking on whole projects is switched off on your permission form. Turn on \"Own projects until done\" in Control → Permissions and ask me again.";
+  const spend = await spendRecord(store, who);
+  const remaining = capFor(who.plan) - spend.spent();
+  if (remaining <= 0) return "You've used this month's Steward allowance, so I can't take on a new project until next month.";
+  let plan;
+  try { plan = await planMilestones(client, b.q, b.history); }
+  catch { plan = { title: String(b.q).replace(/\s+/g, " ").slice(0, 60), milestones: [
+    { title: "Plan agreed", done_when: "A written plan is saved in /mnt/session/outputs/plan.md", status: "todo", evidence: [] },
+    { title: "Work finished", done_when: "The deliverable exists and works where it will be used", status: "todo", evidence: [] },
+    { title: "Checked", done_when: "Checker verified it with evidence", status: "todo", evidence: [] },
+    { title: "You're happy with it", done_when: "The person confirms it's what they wanted", status: "todo", evidence: [] }] }; }
+  const id = "prj_" + ops.rid(5);
+  const p = { id, title: plan.title, goal: String(b.q).slice(0, 4000), milestones: plan.milestones, status: "working", chat: String(b.chat || ""),
+    isOwner: who.isOwner, email: who.email, startedAt: ops.now(), steps: [], evaluations: [], seen: [] };
+  const session = await startSession(client, store, who, remaining, { model: BUILD_MODEL(), title: `Project: ${p.title}` });
+  spend.note(session.id, 0); await spend.save();
+  p.session = session.id; p.model = session._model; p.cursor = new Date(Date.now() - 2000).toISOString();
+  await ops.saveProject(u, p);
+  await ops.setActive(u, id, true);
+  await ops.audit(u, "project.started", { id, title: p.title, milestones: p.milestones.map((m) => m.title), brain: p.model });
+  const note = [settingsNote(b, who), FILES_NOTE, PROJECT_NOTE(p), b._ops || "", who.isOwner ? ownerNote(await ownerServices(store)) : ""].filter(Boolean).join("\n\n");
+  const kick = [{ type: "user.message", content: messageContent(b) }, { type: "system.message", content: [{ type: "text", text: note }] }];
+  try {
+    await client.beta.sessions.events.send(session.id, { events: [...kick, { type: "user.define_outcome", description: `Own this project until it's done: ${String(b.q).slice(0, 3000)}`, rubric: { type: "text", content: ops.rubricFor(p) }, max_iterations: 8 }] });
+    p.outcome = true;
+  } catch (err) {
+    console.error("define_outcome", err?.message);
+    p.outcomeError = String(err?.message || err).slice(0, 500);
+    await client.beta.sessions.events.send(session.id, { events: kick });
+    p.outcome = false;
+  }
+  await ops.saveProject(u, p);
+  const chatKey = chatKeyFor(who, b);
+  const chat = (await store.get(chatKey, { type: "json" })) || {};
+  await store.setJSON(chatKey, { ...chat, project: p.id });
+  return `I own this one until it's done: **${p.title}**.\n\nMilestones:\n${p.milestones.map((m, i) => `${i + 1}. ${m.title} — done when ${m.done_when}`).join("\n")}\n\nI'm working on it now and I'll keep going on my own. You'll get a message here at each step that needs you and when it's finished, with proof for every milestone. Follow along anytime in **Control → Projects**.`;
+}
+
+// A message in a project's chat goes to the project (unless it starts a new one).
+async function replyToProject(b, who, client, store, before) {
+  if (!before?.project || wantsProject(b)) return "";
+  const u = userKey(who.email);
+  const p = await ops.getProject(u, before.project);
+  if (!p || !["working", "needs-you", "blocked"].includes(p.status)) return "";
+  const r = await handleControl({ control: ANSWER_WORDS.test(String(b.q).trim()) ? "projectAnswer" : "projectMsg", id: p.id, text: String(b.q) }, who);
+  const out = await r.json().catch(() => ({}));
+  if (!out.ok) return "";
+  return `Got it, I've passed that to the project **${p.title}** and I'm back on it. I'll message you here as it moves.`;
+}
+
+// ---------- The watchdog: runs every 10 minutes ----------
+async function advanceProject(client, store, ref, deadline) {
+  const p = await ops.getProject(ref.u, ref.id);
+  if (!p || ["done", "stopped"].includes(p.status)) { await ops.setActive(ref.u, ref.id, false); return; }
+  const ctx = { u: ref.u, isOwner: !!p.isOwner, chat: p.chat, project: p.id };
+  const t = trackAsks();
+  const seen = new Set(p.seen || []);
+  let last = p.cursor, finished = null, terminated = false, idle = null, said = [];
+  for await (const e of client.beta.sessions.events.list(p.session, { "created_at[gte]": p.cursor })) {
+    t.see(e);
+    if (e.processed_at && e.processed_at > last) last = e.processed_at;
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    if (e.type === "agent.message") said.push((e.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
+    if (e.type === "span.outcome_evaluation_end") {
+      p.evaluations = [...(p.evaluations || []), { iteration: e.iteration, result: e.result, explanation: String(e.explanation || "").slice(0, 2000), at: ops.now() }];
+      await ops.audit(ref.u, "project.evaluated", { id: p.id, iteration: e.iteration, result: e.result });
+      if (["satisfied", "max_iterations_reached", "failed"].includes(e.result)) finished = e.result;
+    }
+    if (e.type === "session.status_idle") idle = e;
+    if (e.type === "session.status_terminated") terminated = true;
+    if (Date.now() > deadline) break;
+  }
+  p.seen = [...seen].slice(-400);
+  p.cursor = new Date(Date.parse(last) - 60000).toISOString();
+  if (said.length) p.lastMessage = said[said.length - 1].slice(0, 3000);
+  const asks = await settleOps(client, p.session, t.opsPending(), ctx);
+  {
+    const fresh = await ops.getProject(ref.u, ref.id);   // the tools may have updated milestones meanwhile
+    if (fresh) for (const k of ["milestones", "steps", "thread", "confirmedAt"]) if (fresh[k] !== undefined) p[k] = fresh[k];
+    if (fresh && ["done", "stopped"].includes(fresh.status)) p.status = fresh.status;
+  }
+  const open = [...t.open(), ...asks.map((a) => ({ ...a.e, _ask: a.text }))];
+  p.asked = p.asked || [];
+  const fresh = open.filter((e) => !p.asked.includes(e.id));
+  if (fresh.length) {
+    p.asked.push(...fresh.map((e) => e.id));
+    p.status = "needs-you";
+    await ops.notify(ref.u, p.chat, `**Project: ${p.title}** — I need you before I go on:\n\n${describeAsks(fresh)}\n\n(Answer in **Control → Projects**.)`, { project: p.id });
+  }
+  const sess = await client.beta.sessions.retrieve(p.session).catch(() => null);
+  if (sess) { const sp = await spendRecord(store, { u: ref.u }); sp.note(sess.id, cents(sess.usage)); await sp.save(); }
+  const stop = idle?.stop_reason?.type;
+  const quiet = sess && sess.status === "idle" && stop && stop !== "requires_action";
+  if (terminated || stop === "budget_reached") {
+    p.status = "blocked";
+    await ops.notify(ref.u, p.chat, `**Project: ${p.title}** paused: ${stop === "budget_reached" ? "this month's Steward allowance is used up" : "my workspace for it closed"}. Open Control → Projects to restart it.`, { project: p.id });
+    await ops.setActive(ref.u, p.id, false);
+  } else if (finished || quiet) {
+    const blocked = p.milestones.filter((m) => m.status === "blocked");
+    const waiting = blocked.length || (finished !== "satisfied" && p.milestones.some((m) => m.status !== "done"));
+    p.status = "needs-you"; if (!waiting) p.finishedAt = ops.now();
+    const files = await sessionFiles(client, { session: p.session, since: p.startedAt }, true).catch(() => []);
+    p.files = files;
+    const done = p.milestones.filter((m) => m.status === "done").length;
+    await ops.notify(ref.u, p.chat, `**Project: ${p.title}** — ${!waiting ? "every milestone is met" : blocked.length ? "I need you for the next step" : "here's where it stands"} (${done}/${p.milestones.length} done with proof).\n\n` +
+      p.milestones.map((m) => `- ${m.status === "done" ? "✅" : m.status === "blocked" ? "⛔" : "◻️"} ${m.title}${(m.evidence || []).length ? ` — ${(m.evidence || []).map((x) => `[${x.label}](${x.url})`).join(", ")}` : ""}`).join("\n") +
+      (p.lastMessage ? `\n\n${p.lastMessage.slice(0, 1500)}` : "") +
+      (files.length ? "\n\n**Files:**\n" + files.map((f) => `- [${f.name}](${f.url})`).join("\n") : "") +
+      (waiting ? `\n\nJust reply here and I'll carry on.` : `\n\nIs this just what you wanted? Reply here with any changes, or tap **Looks good** in Control → Projects.`), { project: p.id });
+    await ops.audit(ref.u, waiting ? "project.waiting" : "project.finished", { id: p.id, result: finished || "idle", milestonesDone: done });
+    await ops.setActive(ref.u, p.id, false);
+  }
+  await ops.saveProject(ref.u, p);
+}
+
+async function advanceBackground(client, store, run, deadline) {
+  const t = trackAsks();
+  let idle = null; const said = [];
+  for await (const e of client.beta.sessions.events.list(run.session, { "created_at[gte]": run.since })) {
+    t.see(e);
+    if (e.type === "agent.message") said.push((e.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
+    if (e.type === "session.status_idle") idle = e;
+    if (Date.now() > deadline) break;
+  }
+  await settleOps(client, run.session, t.opsPending(), { u: run.u, isOwner: !!run.isOwner, chat: run.chat });
+  const sess = await client.beta.sessions.retrieve(run.session).catch(() => null);
+  const stop = idle?.stop_reason?.type;
+  if (sess && (sess.status === "terminated" || (sess.status === "idle" && stop && stop !== "requires_action"))) {
+    await ops.notify(run.u, run.chat, `**${run.label}**\n\n${said.join("\n\n").trim() || "Done."}`);
+    return true;
+  }
+  return Date.now() - Date.parse(run.since) > 6 * 3600 * 1000;
+}
+
+async function checkSites(deadline) {
+  const users = (await ops.listKeys("watch/")).map((k) => k.slice(6));
+  for (const u of users) {
+    if (Date.now() > deadline) return;
+    const list = await ops.watchFor(u);
+    let changed = false;
+    for (const w of list) {
+      if (Date.now() > deadline) break;
+      if (w.lastCheck && Date.now() - Date.parse(w.lastCheck) < 9 * 60 * 1000) continue;
+      const t0 = Date.now();
+      let code = 0;
+      try { const r = await fetch(w.url, { redirect: "follow", signal: AbortSignal.timeout(6000), headers: { "user-agent": "StewardWatchdog/1.0" } }); code = r.status; } catch {}
+      const status = code >= 200 && code < 400 ? "ok" : "down";
+      if (w.status && w.status !== "pending" && w.status !== status) {
+        await ops.notify(u, "", status === "down" ? `⚠️ **${w.name}** is down (${code || "no answer"}). I'm looking into it.` : `✅ **${w.name}** is back up.`);
+        await ops.audit(u, "watch." + status, { url: w.url, code });
+      }
+      Object.assign(w, { status, code, ms: Date.now() - t0, lastCheck: ops.now() });
+      changed = true;
+    }
+    if (changed) await ops.setJ(`watch/${u}`, list);
+  }
+}
+
+async function duePromises() {
+  const today = new Date().toISOString().slice(0, 10);
+  for (const k of await ops.listKeys("promise/")) {
+    const p = await ops.getJ(k);
+    if (!p || p.status !== "open" || !p.check_by || p.check_by.slice(0, 10) > today || p.remindedOn === today) continue;
+    const u = k.split("/")[1];
+    p.remindedOn = today;
+    await ops.setJ(k, p);
+    await ops.notify(u, p.chat || "", `⏰ A promise of mine is due today: **${p.promise}**${p.how ? ` (checked by: ${p.how})` : ""}. Say "check it" and I'll check it and report.`);
+  }
+}
+
+async function handleWatch() {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
+  const deadline = Date.now() + Number(env("WATCH_MS") || 8000);
+  const did = { projects: 0, runs: 0, tests: null };
+  for (const ref of await ops.activeProjects()) {
+    if (Date.now() > deadline) break;
+    try { await advanceProject(client, store, ref, deadline); did.projects++; } catch (err) { console.error("project", ref.id, err?.message); }
+  }
+  const runs = (await ops.getJ("bg-active")) || [];
+  const keep = [];
+  for (const run of runs) {
+    if (Date.now() > deadline) { keep.push(run); continue; }
+    try { if (!(await advanceBackground(client, store, run, deadline))) keep.push(run); did.runs++; } catch (err) { console.error("bg", err?.message); keep.push(run); }
+  }
+  await ops.setJ("bg-active", keep);
+  await checkSites(deadline).catch((err) => console.error("sites", err?.message));
+  await duePromises().catch(() => {});
+  const last = await ops.latestTests();
+  if (!last || Date.now() - Date.parse(last.at) > 24 * 3600 * 1000) {
+    did.tests = await ops.selfTest();
+    if (!did.tests.ok) {
+      const owner = userKey(env("OWNER_EMAIL").toLowerCase());
+      await ops.notify(owner, "", `🧪 Daily self-test: ${did.tests.passed}/${did.tests.total} passed. Failing: ${did.tests.results.filter((r) => !r.ok).map((r) => r.name).join("; ")}`);
+    }
+  }
+  return json({ ok: true, ...did, at: ops.now() });
+}
+
+async function startBackground(client, u, isOwner, session, chat, label, text) {
+  const since = new Date(Date.now() - 2000).toISOString();
+  await client.beta.sessions.events.send(session, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+  const runs = (await ops.getJ("bg-active")) || [];
+  runs.push({ u, isOwner, session, chat, label, since });
+  await ops.setJ("bg-active", runs);
+}
+
+// ---------- Control: projects, changes (proof + undo), spending, permissions, audit trail, tests ----------
+async function handleControl(b, who) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const store = getStore({ name: "agent-chat", consistency: "strong" });
+  const u = userKey(who.email);
+  const op = String(b.control);
+  if (op === "overview") {
+    const [g, projects, changes, promises, brief, lessons, watch, spent, auditTail, verify, tests, box] = await Promise.all([
+      ops.grantsFor(u, who.isOwner), ops.projectsFor(u), ops.changesFor(u), ops.promisesFor(u), ops.briefFor(u), ops.lessonsFor(u),
+      ops.watchFor(u), ops.monthSpend(u), ops.auditList(u, 150), ops.verifyAudit(u), ops.latestTests(), ops.inbox(u)]);
+    const sp = await spendRecord(store, who);
+    return json({ ok: true, me: { name: who.name, email: who.email, isOwner: who.isOwner, plan: who.plan }, grants: ops.publicGrants(g), summary: ops.grantsSummary(g),
+      projects: projects.map((p) => ({ ...p, seen: undefined, session: undefined, email: undefined })), changes: changes.map((c) => ({ ...c, session: undefined })),
+      promises, brief, lessons, watch, spending: spent, allowance: { used: sp.spent(), cap: capFor(who.plan) },
+      audit: auditTail.reverse(), verify, tests: who.isOwner ? tests : (tests ? { at: tests.at, ok: tests.ok, passed: tests.passed, total: tests.total } : null), inbox: box.length });
+  }
+  if (op === "grants") {
+    const g = await ops.saveGrants(u, who.isOwner, b.grants || {}, b.signedName || who.name || who.email);
+    return json({ ok: true, grants: ops.publicGrants(g), summary: ops.grantsSummary(g) });
+  }
+  if (op === "undo") {
+    const c = await ops.getJ(`change/${u}/${String(b.id || "")}`);
+    if (!c) return json({ ok: false, error: "No such change." });
+    if (c.status === "undone") return json({ ok: false, error: "Already undone." });
+    let session = c.session;
+    const alive = session ? await client.beta.sessions.retrieve(session).then((s) => s.status !== "terminated" && !s.archived_at).catch(() => false) : false;
+    if (!alive) {
+      const sp = await spendRecord(store, who);
+      const s2 = await startSession(client, store, who, Math.max(1, capFor(who.plan) - sp.spent()), { title: "Undo a change" });
+      sp.note(s2.id, 0); await sp.save(); session = s2.id;
+    }
+    await startBackground(client, u, who.isOwner, session, c.chat, `Undo: ${c.what}`,
+      `UNDO REQUEST from the person (from Control): reverse change ${c.id}.\nWhat was changed: ${c.what}\nWhere: ${c.where}\nBefore: ${c.before}\nRecorded undo: ${c.undo}\nDo the undo now, check it from outside, then call steward_record_change with phase "undone", change_id ${c.id} and proof. Then tell them in one or two sentences what you reversed and how you checked it.`);
+    c.status = "undo-requested"; c.undoRequestedAt = ops.now();
+    await ops.setJ(`change/${u}/${c.id}`, c);
+    await ops.audit(u, "change.undo_requested", { id: c.id, what: c.what });
+    return json({ ok: true });
+  }
+  if (op === "projectMsg" || op === "projectDone" || op === "projectStop" || op === "projectAnswer") {
+    const p = await ops.getProject(u, String(b.id || ""));
+    if (!p) return json({ ok: false, error: "No such project." });
+    if (op === "projectDone") { p.status = "done"; p.confirmedAt = ops.now(); await ops.saveProject(u, p); await ops.setActive(u, p.id, false); await ops.audit(u, "project.confirmed", { id: p.id }); return json({ ok: true }); }
+    if (op === "projectStop") { p.status = "stopped"; await ops.saveProject(u, p); await ops.setActive(u, p.id, false);
+      await client.beta.sessions.events.send(p.session, { events: [{ type: "user.interrupt" }] }).catch(() => {}); await ops.audit(u, "project.stopped", { id: p.id }); return json({ ok: true }); }
+    const text = String(b.text || "").trim().slice(0, 4000);
+    if (op === "projectAnswer") {
+      const allow = /^(allow|yes|approve|ok|okay|sure|go ahead)/i.test(text);
+      const open = await pendingAsks(client, p.session, p.startedAt, { u, isOwner: who.isOwner, chat: p.chat, project: p.id });
+      const evs = [];
+      for (const e of open) {
+        if (e._ask) evs.push({ type: "user.custom_tool_result", custom_tool_use_id: e.id, ...(await ops.answerOpsAsk({ u, isOwner: who.isOwner }, e, allow)) });
+        else if (e.type === "agent.custom_tool_use") evs.push({ type: "user.custom_tool_result", custom_tool_use_id: e.id, ...(await answerInstall(client, store, e, allow && who.isOwner)) });
+        else evs.push(allow ? { type: "user.tool_confirmation", tool_use_id: e.id, result: "allow" } : { type: "user.tool_confirmation", tool_use_id: e.id, result: "deny", deny_message: "The person did not allow this." });
+      }
+      if (evs.length) await client.beta.sessions.events.send(p.session, { events: evs });
+      p.status = "working"; await ops.saveProject(u, p); await ops.setActive(u, p.id, true);
+      await ops.audit(u, "project.answered", { id: p.id, allow, n: evs.length });
+      return json({ ok: true, answered: evs.length });
+    }
+    if (!text) return json({ ok: false, error: "Write a message." });
+    p.status = "working"; p.thread = [...(p.thread || []), { role: "you", text, at: ops.now() }].slice(-100);
+    const sess = await client.beta.sessions.retrieve(p.session).catch(() => null);
+    const evs = [{ type: "user.message", content: [{ type: "text", text }] }];
+    const settled = sess?.outcome_evaluations?.length && sess.status === "idle";
+    if (settled && p.outcome) evs.push({ type: "user.define_outcome", description: `Follow-up on project "${p.title}": ${text}`, rubric: { type: "text", content: ops.rubricFor(p) + `\n\nAlso: the person's follow-up is fully handled: ${text}` }, max_iterations: 5 });
+    await client.beta.sessions.events.send(p.session, { events: evs }).catch(async () => client.beta.sessions.events.send(p.session, { events: evs.slice(0, 1) }));
+    await ops.saveProject(u, p); await ops.setActive(u, p.id, true);
+    await ops.audit(u, "project.message", { id: p.id });
+    return json({ ok: true });
+  }
+  if (op === "verify") return json({ ok: true, verify: await ops.verifyAudit(u) });
+  if (op === "runTests") {
+    if (!who.isOwner) return json({ ok: false, error: "Only the owner runs the self-test." });
+    return json({ ok: true, tests: await ops.selfTest() });
+  }
+  if (op === "watch") return json({ ok: true, text: (await ops.runOpsTool({ u, isOwner: who.isOwner }, "steward_watch_site", { url: b.url, name: b.name, remove: !!b.remove })).text });
+  if (op === "forgetLesson") { await ops.setJ(`lessons/${u}`, (await ops.lessonsFor(u)).filter((l) => l.lesson !== b.lesson)); await ops.audit(u, "lesson.removed", { lesson: b.lesson }); return json({ ok: true }); }
+  return json({ ok: false, error: "Unknown control action." });
+}
+
+// ---------- One-time setup by the owner: the team and the browser skill ----------
+const DESIGNER = {
+  name: "Designer",
+  description: "Makes visual and written work: web pages, layouts, graphics, slides, documents and copy drafts. Give it one self-contained brief: what to make, for whom, the brand (colors, fonts, logo path), sizes, and the exact output path.",
+  system: "You are Designer on Steward's team. Make exactly what the brief asks, to a professional standard: clean layout, real hierarchy, the person's brand and real content (never invent facts, prices or testimonials; leave clear placeholders instead). Save everything to the path given (under /mnt/session/outputs/ unless told otherwise). Check your own work: open every page you make with a headless browser at 400px and 1280px wide, screenshot it, look at the screenshots, and fix what's off. Report back: files made (paths), screenshots (paths), and anything you couldn't do. You never sign in, spend money or change anything live.",
+};
+const CHECKER = {
+  name: "Checker",
+  description: "Independently verifies finished work against the definition of done and reports evidence. Give it what was made, where (live URL or file path) and what 'done' means.",
+  system: "You are Checker on Steward's team. You did not make the work, so check it with fresh eyes against the brief and this definition of done: it works where it will be used (a live URL answers 200 from outside, with no login wall); it looks right on phone (400px) and desktop (1280px) — take screenshots with a headless browser and look at them; every link and button works (fetch them); the person's real content and branding are kept and nothing invented is shown as real. Report each criterion as PASS or FAIL with evidence (status codes, screenshot paths under /mnt/session/outputs/checks/, exact problems with where to fix them). Never change the work yourself and never call something passed that you didn't check.",
+};
+const LEAD_MARK = "## Lead agent and obligations (Steward Control)";
+const LEAD_SYSTEM = `${LEAD_MARK}
+You lead a team. On your roster: Designer (visual and written work) and Checker (independent verification). For design jobs, give Designer a self-contained brief (paths, sizes, brand, where to save), then send the result to Checker with what "done" means, and fix what Checker finds before you call anything done. Do small things yourself. Your helpers work under the same permission form as you; only you sign in, spend or change live things, through your steward_* tools.
+
+On every job:
+- Permissions: the person's permission form is enforced by your steward_* tools (steward_permissions shows it). Never work around a refusal; ask them instead.
+- Before changing anything live (a website, an account, a setting, a file they rely on) call steward_record_change with phase "plan" (what, where, the before-state, the exact undo). Change it only if the answer is approved. Afterwards call phase "done" with proof (the live URL you checked and the screenshot you looked at). If it's wrong, undo it with what you recorded and call phase "undone".
+- Owned projects: keep the receipt current with steward_project (start, step, done with evidence, blocked). Never mark a milestone done without proof.
+- Promises: anything you'll do or check later goes in steward_promise.
+- Learning: when they correct you, save the lasting rule with steward_learn, and follow every lesson in your notes. Keep their brief current with steward_brief.
+- Money: never ask for, type or store a card number. To buy something call steward_request_purchase; you get a spending token only within their caps. Pay with steward_redeem_token.
+- Websites without an API (computer use): when "Work in websites" is on, use the steward-browser skill to operate sites in a real browser on your computer. When a site needs their own sign-in (or a payment), call steward_request_signin, give them the link, and let them sign in themselves on the live view. Never ask for or type a password.
+- Websites they want watched: steward_watch_site.`;
+
+async function handleAdmin(b) {
+  if (!(await isOwnerKey(String(b.ownerKey || "").trim()))) return json({ ok: false, error: "That Steward Key isn't right." }, 403);
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const out = {};
+  if (b.admin === "team") {
+    const saved = (await ops.getJ("team-agents")) || {};
+    const tools = (extra) => [{ type: "agent_toolset_20260401", default_config: { enabled: true, permission_policy: { type: "auto" } }, configs: [{ name: "web_search", enabled: true }, { name: "web_fetch", enabled: true }, ...extra] }];
+    for (const [k, def] of [["designer", DESIGNER], ["checker", CHECKER]]) {
+      const body = { name: def.name, description: def.description, system: def.system, model: { id: "claude-sonnet-5-5", effort: "medium" }, tools: tools([]) };
+      if (saved[k]) {
+        const cur = await client.beta.agents.retrieve(saved[k]);
+        await client.beta.agents.update(saved[k], { version: cur.version, ...body });
+      } else saved[k] = (await client.beta.agents.create(body)).id;
+    }
+    await ops.setJ("team-agents", saved);
+    const lead = await client.beta.agents.retrieve(env("STEWARD_AGENT_ID"));
+    const system = String(lead.system || "").includes(LEAD_MARK) ? String(lead.system).split(LEAD_MARK)[0].trimEnd() + "\n\n" + LEAD_SYSTEM : String(lead.system || "") + "\n\n" + LEAD_SYSTEM;
+    await client.beta.agents.update(env("STEWARD_AGENT_ID"), { version: lead.version, system,
+      multiagent: { type: "multiagent_20261001", subagents: { type: "enabled", predefined_agents: [saved.designer, saved.checker, { type: "self" }], inline_agents: { type: "disabled" } }, workflows: { type: "disabled" } } });
+    out.team = saved; out.lead = "updated";
+  }
+  if (b.admin === "skill" && b.skill?.name) {
+    const store = getStore({ name: "skills", consistency: "strong" });
+    const installed = (await store.get("installed", { type: "json" })) || [];
+    const had = installed.find((k) => k.name === b.skill.name);
+    if (had) {
+      const files = await Promise.all(b.skill.files.map((f) => toFile(Buffer.from(String(f.content), "utf8"), `${b.skill.name}/${f.path}`)));
+      await client.skills.versions.create(had.skill_id, { files });
+      out.skill = { updated: had.skill_id };
+    } else out.skill = { installed: await installSkill(client, b.skill) };
+  }
+  if (b.admin === "inspect") {
+    const a = await client.beta.agents.retrieve(env("STEWARD_AGENT_ID"));
+    out.agent = { version: a.version, model: a.model, multiagent: a.multiagent, tools: (a.tools || []).map((t) => t.type + ":" + (t.name || "")), skills: a.skills, hasLead: String(a.system || "").includes(LEAD_MARK) };
+    out.team = await ops.getJ("team-agents");
+  }
+  if (b.admin === "watchNow") return handleWatch();
+  return json({ ok: true, ...out });
+}
+
+// Stripe's real-time card check (Issuing): approves a charge only within its spending token.
+async function handleStripe(req) {
+  const raw = await req.text();
+  const secret = env("STRIPE_ISSUING_WEBHOOK_SECRET");
+  const sig = req.headers.get("stripe-signature") || "";
+  const parts = Object.fromEntries(sig.split(",").map((x) => x.split("=")));
+  const expect = secret ? createHmac("sha256", secret).update(`${parts.t}.${raw}`).digest("hex") : "";
+  const good = secret && parts.v1 && expect.length === parts.v1.length && timingSafeEqual(Buffer.from(expect), Buffer.from(parts.v1)) && Math.abs(Date.now() / 1000 - Number(parts.t)) < 300;
+  if (!good) return new Response("bad signature", { status: 400 });
+  const evt = JSON.parse(raw);
+  if (evt.type !== "issuing_authorization.request") return json({ received: true });
+  const verdict = await ops.issuingAuthorize(evt);
+  return new Response(JSON.stringify(verdict), { status: 200, headers: { "content-type": "application/json", "Stripe-Version": "2025-03-31.basil" } });
+}
+
 export default async (req) => {
+  const url = new URL(req.url);
   if (req.method === "GET") {
-    const url = new URL(req.url);
     if (url.searchParams.get("f")) return handleDownload(url).catch((err) => { console.error("download", err); return new Response("Couldn't get that file right now.", { status: 502 }); });
   }
+  if (req.method === "POST" && url.searchParams.get("stripe") === "issuing") return handleStripe(req).catch(() => json({ approved: false }));
   if (req.method !== "POST") return json({ error: "Use POST." }, 405);
   const missing = ["ANTHROPIC_API_KEY", "STEWARD_AGENT_ID", "STEWARD_ENVIRONMENT_ID", "OWNER_EMAIL"].filter((k) => !env(k));
   if (missing.length) return json({ reply: `Steward's agent isn't set up yet (missing ${missing.join(", ")}).` });
 
   let b = {};
   try { b = await req.json(); } catch {}
+  // The live sign-in view: the browser on Steward's computer and the person's screen meet here.
+  if (b.hand) return json(await (b.box ? ops.handoffBox(b) : ops.handoffPerson(b)).catch((err) => ({ ok: false, error: String(err?.message || err) })));
+  if (b.watch) {
+    const k = String(req.headers.get("x-steward-internal") || "");
+    const want = env("STEWARD_INTERNAL_SECRET");
+    if (!want || k.length !== want.length || !timingSafeEqual(Buffer.from(k), Buffer.from(want))) return json({ ok: false }, 403);
+    return handleWatch().catch((err) => json({ ok: false, error: String(err?.message || err) }));
+  }
+  if (b.admin) return handleAdmin(b).catch((err) => json({ ok: false, error: String(err?.message || err) }));
   if (b.services || b.servicesStatus) {
     if (b.servicesStatus) {
       if (!(await isOwnerKey(String(b.ownerKey || "").trim()))) return json({ ok: false, error: "That Steward Key isn't right." }, 403);
@@ -1066,6 +1547,9 @@ export default async (req) => {
   if (!who) return json({ auth: false });
 
   try {
+    if (b.control) return await handleControl(b, who);
+    if (b.inbox) return json({ ok: true, notes: await ops.inbox(userKey(who.email)) });
+    if (b.inboxAck) { await ops.inboxAck(userKey(who.email), b.inboxAck); return json({ ok: true }); }
     if (b.poll) return await handlePoll(b, who);
     if (b.warm) return await handleWarm(b, who);
     if (b.stream && typeof b.q === "string" && b.q.trim()) return handleStream(b, who);
@@ -1075,6 +1559,7 @@ export default async (req) => {
     const status = err instanceof Anthropic.APIError ? ` (${err.status})` : "";
     console.error("agent-chat error", err);
     if (b.poll) return json({ done: true, reply: `I hit a problem reaching my workspace${status}. Please try again.` });
+    if (b.control) return json({ ok: false, error: String(err?.message || err).slice(0, 300) });
     return json({ reply: `I hit a problem reaching my workspace${status}. Please try again.` });
   }
 };
