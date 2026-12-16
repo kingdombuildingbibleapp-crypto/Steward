@@ -1169,7 +1169,10 @@ async function startProject(b, who, client, store) {
   const note = [settingsNote(b, who), FILES_NOTE, PROJECT_NOTE(p), b._ops || "", who.isOwner ? ownerNote(await ownerServices(store)) : ""].filter(Boolean).join("\n\n");
   const kick = [{ type: "user.message", content: messageContent(b) }, { type: "system.message", content: [{ type: "text", text: note }] }];
   try {
-    await client.beta.sessions.events.send(session.id, { events: [...kick, { type: "user.define_outcome", description: `Own this project until it's done: ${String(b.q).slice(0, 3000)}`, rubric: { type: "text", content: ops.rubricFor(p) }, max_iterations: 8 }] });
+    // The outcome must follow the user's message, and a system.message can't sit between them, so the
+    // project instructions ride along as a second block of the same message.
+    const withNote = { type: "user.message", content: [...messageContent(b), { type: "text", text: "[Steward project instructions, not from the person]\n" + note }] };
+    await client.beta.sessions.events.send(session.id, { events: [withNote, { type: "user.define_outcome", description: `Own this project until it's done: ${String(b.q).slice(0, 3000)}`, rubric: { type: "text", content: ops.rubricFor(p) }, max_iterations: 8 }] });
     p.outcome = true;
   } catch (err) {
     console.error("define_outcome", err?.message);
@@ -1182,6 +1185,14 @@ async function startProject(b, who, client, store) {
   const chat = (await store.get(chatKey, { type: "json" })) || {};
   await store.setJSON(chatKey, { ...chat, project: p.id });
   return `I own this one until it's done: **${p.title}**.\n\nMilestones:\n${p.milestones.map((m, i) => `${i + 1}. ${m.title} — done when ${m.done_when}`).join("\n")}\n\nI'm working on it now and I'll keep going on my own. You'll get a message here at each step that needs you and when it's finished, with proof for every milestone. Follow along anytime in **Control → Projects**.`;
+}
+
+// Proof that points at a file on Steward's computer becomes the signed download link for that file.
+function linkEvidence(p) {
+  const byName = new Map((p.files || []).map((f) => [f.name, f.url]));
+  const fix = (e) => (e && /^\/mnt\/session\/outputs\//.test(e.url) && byName.get(e.url.split("/").pop())) ? { ...e, url: byName.get(e.url.split("/").pop()) } : e;
+  for (const m of p.milestones || []) m.evidence = (m.evidence || []).map(fix);
+  return p;
 }
 
 // A message in a project's chat goes to the project (unless it starts a new one).
@@ -1250,6 +1261,7 @@ async function advanceProject(client, store, ref, deadline) {
     p.status = "needs-you"; if (!waiting) p.finishedAt = ops.now();
     const files = await sessionFiles(client, { session: p.session, since: p.startedAt }, true).catch(() => []);
     p.files = files;
+    linkEvidence(p);
     const done = p.milestones.filter((m) => m.status === "done").length;
     await ops.notify(ref.u, p.chat, `**Project: ${p.title}** — ${!waiting ? "every milestone is met" : blocked.length ? "I need you for the next step" : "here's where it stands"} (${done}/${p.milestones.length} done with proof).\n\n` +
       p.milestones.map((m) => `- ${m.status === "done" ? "✅" : m.status === "blocked" ? "⛔" : "◻️"} ${m.title}${(m.evidence || []).length ? ` — ${(m.evidence || []).map((x) => `[${x.label}](${x.url})`).join(", ")}` : ""}`).join("\n") +
@@ -1366,7 +1378,13 @@ async function handleControl(b, who) {
       ops.watchFor(u), ops.monthSpend(u), ops.auditList(u, 150), ops.verifyAudit(u), ops.latestTests(), ops.inbox(u)]);
     const sp = await spendRecord(store, who);
     return json({ ok: true, me: { name: who.name, email: who.email, isOwner: who.isOwner, plan: who.plan }, grants: ops.publicGrants(g), summary: ops.grantsSummary(g),
-      projects: projects.map((p) => ({ ...p, seen: undefined, session: undefined, email: undefined })), changes: changes.map((c) => ({ ...c, session: undefined })),
+      projects: await Promise.all(projects.map(async (p) => {
+        if (p.session && (p.milestones || []).some((m) => (m.evidence || []).some((e) => /^\/mnt\/session\/outputs\//.test(e.url)))) {
+          p.files = await sessionFiles(client, { session: p.session, since: p.startedAt }, false).catch(() => p.files || []);
+          linkEvidence(p);
+        }
+        return { ...p, seen: undefined, session: undefined, email: undefined };
+      })), changes: changes.map((c) => ({ ...c, session: undefined })),
       promises, brief, lessons, watch, spending: spent, allowance: { used: sp.spent(), cap: capFor(who.plan) },
       audit: auditTail.reverse(), verify, tests: who.isOwner ? tests : (tests ? { at: tests.at, ok: tests.ok, passed: tests.passed, total: tests.total } : null), inbox: box.length });
   }
@@ -1466,8 +1484,10 @@ async function handleAdmin(b) {
   if (b.admin === "team") {
     const saved = (await ops.getJ("team-agents")) || {};
     const tools = (extra) => [{ type: "agent_toolset_20260401", default_config: { enabled: true, permission_policy: { type: "auto" } }, configs: [{ name: "web_search", enabled: true }, { name: "web_fetch", enabled: true }, ...extra] }];
+    const browser = ((await getStore({ name: "skills", consistency: "strong" }).get("installed", { type: "json" })) || []).find((k) => k.name === "steward-browser");
+    const skills = browser ? [{ type: "custom", skill_id: browser.skill_id, version: "latest" }] : [];
     for (const [k, def] of [["designer", DESIGNER], ["checker", CHECKER]]) {
-      const body = { name: def.name, description: def.description, system: def.system, model: { id: "claude-sonnet-5-5", effort: "medium" }, tools: tools([]) };
+      const body = { name: def.name, description: def.description, system: def.system + (browser ? " To look at pages, use the steward-browser skill (python3 steward_browser.py open URL, then read the screenshot it saves); it installs its own browser on first use." : ""), model: { id: "claude-sonnet-5-5", effort: "medium" }, tools: tools([]), skills };
       if (saved[k]) {
         const cur = await client.beta.agents.retrieve(saved[k]);
         await client.beta.agents.update(saved[k], { version: cur.version, ...body });
