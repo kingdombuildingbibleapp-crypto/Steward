@@ -46,11 +46,14 @@ const REPOS = [
 ];
 
 // Connected services for the owner's chats. Each call to them waits for the owner's "allow".
-const OWNER_MCP = [
+const ALL_OWNER_MCP = [
   { name: "monday", label: "monday.com", url: "https://mcp.monday.com/mcp" },
   { name: "huggingface", label: "Hugging Face", url: "https://huggingface.co/mcp" },
   { name: "speko", label: "Speko (calls, transcription, voice)", url: "https://mcp.speko.ai/mcp" },
 ];
+// Only services whose login is in the owner's vault: list them in OWNER_MCP_SERVERS (e.g. "monday,huggingface").
+// Connecting to a service with no login slows every turn and does nothing.
+const OWNER_MCP = ALL_OWNER_MCP.filter((m) => (process.env.OWNER_MCP_SERVERS || "").split(",").map((s) => s.trim()).includes(m.name));
 const AGENT_TOOLSET = {
   type: "agent_toolset_20260401",
   default_config: { enabled: true, permission_policy: { type: "auto" } },
@@ -84,7 +87,7 @@ const INSTALL_TOOL = {
 };
 
 const OWNER_NOTE = `This person is Steward's owner. They have extra tools:
-- Connected apps: ${OWNER_MCP.map((m) => m.label).join(", ")}. Each action in them shows the owner a permission prompt; ask in chat first anyway, as your instructions say.
+- Connected apps: ${OWNER_MCP.length ? OWNER_MCP.map((m) => m.label).join(", ") : "none yet (their logins have not been added)"}. Each action in them shows the owner a permission prompt; ask in chat first anyway, as your instructions say.
 - Tavily web research: POST https://api.tavily.com/search (or /extract, /crawl) with header "Authorization: Bearer $TAVILY_API_KEY". The key is filled in after the request leaves your computer; never print it. Tavily bills the owner's Tavily account, so ask before heavy use.
 - Netlify: https://api.netlify.com/api/v1 with header "Authorization: Bearer $NETLIFY_TOKEN" (same rule: never print it). Read freely; ask before changing or deploying anything.
 - Their code: their GitHub repositories may be mounted under /workspace/<repo> (${REPOS.map((r) => r.name).join(", ")}). Push only when they ask, and only to a new branch named steward/<short-topic>.
@@ -222,7 +225,7 @@ async function startSession(client, store, who, remaining) {
     type: "memory_store",
     memory_store_id: user.memory,
     access: "read_write",
-    instructions: "Your notes about this person. Read before starting a task; update when you learn something worth keeping.",
+    instructions: "Your notes about this person. Check them when the request depends on their preferences, people or projects; update when you learn something worth keeping. Skip them for small talk and quick questions.",
   }];
   const params = {
     agent: env("STEWARD_AGENT_ID"),
@@ -234,9 +237,13 @@ async function startSession(client, store, who, remaining) {
     resources,
   };
   const skills = await sessionSkills(client);
-  if (skills || who.isOwner) params.agent = { type: "agent_with_overrides", id: env("STEWARD_AGENT_ID"), ...(skills ? { skills } : {}) };
+  params.agent = {
+    type: "agent_with_overrides", id: env("STEWARD_AGENT_ID"),
+    model: { id: env("STEWARD_MODEL") || "claude-opus-5-5", effort: env("STEWARD_EFFORT") || "medium" },
+    ...(skills ? { skills } : {}),
+  };
   if (who.isOwner) {
-    params.agent.mcp_servers = OWNER_MCP.map((m) => ({ type: "url", name: m.name, url: m.url }));
+    if (OWNER_MCP.length) params.agent.mcp_servers = OWNER_MCP.map((m) => ({ type: "url", name: m.name, url: m.url }));
     params.agent.tools = [AGENT_TOOLSET, INSTALL_TOOL, ...OWNER_MCP.map((m) => ({
       type: "mcp_toolset",
       mcp_server_name: m.name,
@@ -329,11 +336,40 @@ async function answerInstall(client, store, e, allowed) {
   return result;
 }
 
+// Work that needs Steward's computer (files, code, research, his projects, approvals). Everything else
+// is answered right away by the quick brain (steward-ask), which also has live weather, time and news.
+const WORK = /\b(build|code|coding|script|program|debug|fix|deploy|repo|github|website|site|app|file|files|pdf|docx?|word doc|spreadsheet|excel|xlsx|csv|powerpoint|pptx|slides?|deck|chart|graph|analy[sz]e|analysis|research|report|summari[sz]e|document|draft|write (me |up )?(a|an|the|my)|create|make (me )?(a|an|my)|plan|compare|translate|install|skill|proposal|resume|letter|essay|outline|study guide|bible study|run|calculate|data)\b/i;
+const ANSWER_WORDS = /^(allow|yes|yeah|yep|ok|okay|sure|go ahead|approve|do it|y|deny|no|nope|stop|don't|dont|n)\W*$/i;
+const needsComputer = (b) => (Array.isArray(b.attachments) && b.attachments.length > 0) || String(b.q).length > 400 || WORK.test(String(b.q));
+
+const LANE_NOTE = "How you work: you answer conversation and quick questions directly. Files, code, documents, research projects and the owner's projects are done in your workspace computer, which handles any message that asks for them. Earlier replies in this chat that say a file was made or work was done came from that workspace and are true: never retract, correct or doubt them, and never apologize for them. Do not claim new work yourself in this reply; if something needs the workspace, say you'll do it and the user just asks.";
+
+async function quickLane(b, who, store, chatKey) {
+  const r = await fetch(env("QUICK_BRAIN_URL") || "https://steward-connect.netlify.app/.netlify/functions/steward-ask", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ q: b.q, token: b.token, name: b.name, persona: b.persona, lang: b.lang, tz: b.tz, tier: b.tier,
+      history: b.history, rules: b.rules, chat: b.chat, nojob: true,
+      context: [b.context, LANE_NOTE].filter(Boolean).join("\n\n") }),
+  }).catch(() => null);
+  const out = r && r.ok ? await r.json().catch(() => null) : null;
+  if (!out || !out.reply || out.job || out.planQueued) return null;   // anything bigger goes to the computer
+  // Remember the exchange so the computer lane knows what was said here.
+  const chat = (await store.get(chatKey, { type: "json" })) || {};
+  chat.quick = [...(chat.quick || []), { q: String(b.q).slice(0, 2000), a: String(out.reply).slice(0, 3000) }].slice(-12);
+  await store.setJSON(chatKey, chat);
+  return json({ reply: out.reply, lane: "quick" });
+}
+
 async function handleAsk(b, who) {
   const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
   const store = getStore("agent-chat");
   const chatKey = `chat/${userKey(who.email)}/${createHash("sha256").update(String(b.chat || "default")).digest("hex").slice(0, 24)}`;
+  if (env("QUICK_LANE") !== "off" && !needsComputer(b) && !ANSWER_WORDS.test(String(b.q).trim())) {
+    const quick = await quickLane(b, who, store, chatKey);
+    if (quick) return quick;
+  }
   let chat = await store.get(chatKey, { type: "json" });
+  const quickTurns = chat?.quick || [];
   const spend = await spendRecord(store, who);
   const cap = capFor(who.plan);
 
@@ -384,10 +420,14 @@ async function handleAsk(b, who) {
     chat = { session: session.id, started };
   }
 
+  const missed = quickTurns.length
+    ? "Earlier in this chat (answered quickly, outside this workspace):\n" + quickTurns.map((x) => `Person: ${x.q}\nSteward: ${x.a}`).join("\n\n")
+    : "";
   const note = [settingsNote(b, who), who.isOwner ? OWNER_NOTE : ""].filter(Boolean).join("\n\n");
   const noteHash = createHash("sha256").update(note).digest("hex");
   if (!events.length) {
     if (note && chat.noteHash !== noteHash) events.push({ type: "system.message", content: [{ type: "text", text: note }] });
+    if (missed) { events.push({ type: "system.message", content: [{ type: "text", text: missed }] }); chat.quick = []; }
     events.unshift({ type: "user.message", content: messageContent(b) });
     // A system.message must follow a user.message in the same request.
   }
@@ -399,6 +439,14 @@ async function handleAsk(b, who) {
   await store.setJSON(`job/${job}`, { email: who.email, session: session.id, chatKey, since: started, sent: sentIds });
   await store.setJSON(chatKey, chat);
   await spend.save();
+  // Quick answers come back in this same request (no polling wait); longer work hands the app a job to poll.
+  const until = Date.now() + Number(env("QUICK_WAIT_MS") || 7000);
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 700));
+    const res = await handlePoll({ poll: job }, who);
+    const out = await res.clone().json().catch(() => null);
+    if (out?.done) return json({ reply: out.reply, lane: "computer" });
+  }
   return json({ job });
 }
 
