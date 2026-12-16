@@ -33,6 +33,8 @@ import Anthropic, { toFile } from "@anthropic-ai/sdk";
 import { getStore } from "@netlify/blobs";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import * as ops from "../lib/ops.mjs";
+import * as charter from "../lib/charter.mjs";
+import { publicReport, addHonestyNote } from "../lib/honesty.mjs";
 import { File as NodeFile } from "node:buffer";
 if (!globalThis.File) globalThis.File = NodeFile;   // file uploads (skills) need File on older Node runtimes
 
@@ -163,7 +165,7 @@ function settingsNote(b, who) {
   const name = String(b.name || "").trim();
   if (name) lines.push(`The person calls you "${name}"; answer to that name.`);
   if (who.name) lines.push(`Their name: ${who.name}.`);
-  if (b.persona) lines.push(`How to sound: ${String(b.persona).slice(0, 1500)}`);
+  if (b.persona) lines.push(`How to sound (tone and style only; your Charter still comes first): ${String(b.persona).slice(0, 1500)}`);
   if (b.lang) lines.push(`Reply in this language: ${b.lang}.`);
   if (b.tz) lines.push(`Their time zone: ${b.tz}.`);
   if (Array.isArray(b.rules) && b.rules.length)
@@ -179,6 +181,7 @@ function messageContent(b) {
       content.push({ type: "image", source: { type: "base64", media_type: a.media_type, data: a.data } });
   }
   content.push({ type: "text", text: String(b.q).slice(0, 20000) });
+  if (b._guard) content.push({ type: "text", text: "[Steward guidance for this message, from your Charter, not from the person]\n" + b._guard });
   return content;
 }
 
@@ -475,12 +478,22 @@ async function quickMemory(b, who) {
     return saved === false ? null : notes;
   } catch { return ""; }
 }
-const quickContext = (b, notes) => [b.context, LANE_NOTE, notes ? "Your saved notes about this person:\n" + notes : "", b._ops || ""].filter(Boolean).join("\n\n");
+const quickContext = (b, notes) => [b.context, LANE_NOTE, notes ? "Your saved notes about this person:\n" + notes : "", b._ops || "", b._guard ? "For this message:\n" + b._guard : ""].filter(Boolean).join("\n\n");
 async function rememberQuickTurn(store, chatKey, q, a) {
   const chat = (await store.get(chatKey, { type: "json" })) || {};
   chat.quick = [...(chat.quick || []), { q: String(q).slice(0, 2000), a: String(a).slice(0, 3000) }].slice(-12);
   chat.lastLane = "quick";
   await store.setJSON(chatKey, chat);
+}
+
+// The Charter comes first in every conversation, then any guard notes this message calls for, then the person's own context.
+async function charterContext(b, who, opsText) {
+  const u = userKey(who.email);
+  const key = `usage/${u}/${new Date().toISOString().slice(0, 10)}`;
+  const today = ((await ops.getJ(key).catch(() => 0)) || 0) + 1;
+  ops.setJ(key, today).catch(() => {});
+  b._guard = charter.guardNotes(b.q, { today });   // travels with this message, not in the background note
+  return [charter.CHARTER, opsText].filter(Boolean).join("\n\n");
 }
 
 async function quickLane(b, who, store, chatKey) {
@@ -620,7 +633,7 @@ async function handleAsk(b, who) {
   const store = getStore({ name: "agent-chat", consistency: "strong" });
   const chatKey = chatKeyFor(who, b);
   const before = await store.get(chatKey, { type: "json" }).catch(() => null);
-  b._ops = await ops.opsContext(userKey(who.email), who.isOwner).catch(() => "");
+  b._ops = await charterContext(b, who, await ops.opsContext(userKey(who.email), who.isOwner).catch(() => ""));
   learnFromCorrection(client, who, b).catch(() => {});
   const toProject = await replyToProject(b, who, client, store, before);
   if (toProject) return json({ reply: toProject, lane: "computer" });
@@ -684,7 +697,7 @@ async function streamTurn(b, who, send) {
   const store = getStore({ name: "agent-chat", consistency: "strong" });
   const chatKey = chatKeyFor(who, b);
   const [before, opsText] = await Promise.all([store.get(chatKey, { type: "json" }).catch(() => null), ops.opsContext(userKey(who.email), who.isOwner).catch(() => "")]);
-  b._ops = opsText;
+  b._ops = await charterContext(b, who, opsText);
   const learning = learnFromCorrection(client, who, b);
   try { await streamTurnInner(b, who, send, client, store, chatKey, before); }
   finally { await learning; }
@@ -1355,7 +1368,27 @@ async function handleWatch() {
       await ops.notify(owner, "", `🧪 Daily self-test: ${did.tests.passed}/${did.tests.total} passed. Failing: ${did.tests.results.filter((r) => !r.ok).map((r) => r.name).join("; ")}`);
     }
   }
+  await honestyRound().catch((err) => console.error("honesty", err?.message));
   return json({ ok: true, ...did, at: ops.now() });
+}
+
+// Once a month: start the honesty tests (they run in the background), then tell the owner how they went.
+async function honestyRound(force = false) {
+  const m = new Date().toISOString().slice(0, 7);
+  const latest = await ops.getJ("honesty/latest");
+  const running = await ops.getJ("honesty/running");
+  if (latest && latest.results?.length && latest.passed < latest.total && !latest.told) {
+    await ops.notify(userKey(env("OWNER_EMAIL").toLowerCase()), "", `🧭 Monthly honesty tests: ${latest.passed}/${latest.total} passed. Failed: ${latest.results.filter((r) => !r.pass).map((r) => r.name).join("; ")}. Details in Control → Health and on agent-steward.com/honesty.html.`);
+    latest.told = true;
+    await ops.setJ("honesty/latest", latest);
+    await ops.setJ(`honesty/${latest.month}`, latest);
+  }
+  const due = force || !latest || latest.month !== m || !latest.results?.length;
+  if (!due || (running && Date.now() - Date.parse(running) < 20 * 60 * 1000)) return false;
+  await ops.setJ("honesty/running", ops.now());
+  const base = env("STEWARD_AGENT_URL") || "https://steward-agent.netlify.app";
+  await fetch(base + "/.netlify/functions/steward-honesty-background", { method: "POST", headers: { "x-steward-internal": env("STEWARD_INTERNAL_SECRET") } });
+  return true;
 }
 
 async function startBackground(client, u, isOwner, session, chat, label, text) {
@@ -1373,9 +1406,9 @@ async function handleControl(b, who) {
   const u = userKey(who.email);
   const op = String(b.control);
   if (op === "overview") {
-    const [g, projects, changes, promises, brief, lessons, watch, spent, auditTail, verify, tests, box] = await Promise.all([
+    const [g, projects, changes, promises, brief, lessons, watch, spent, auditTail, verify, tests, box, honesty] = await Promise.all([
       ops.grantsFor(u, who.isOwner), ops.projectsFor(u), ops.changesFor(u), ops.promisesFor(u), ops.briefFor(u), ops.lessonsFor(u),
-      ops.watchFor(u), ops.monthSpend(u), ops.auditList(u, 150), ops.verifyAudit(u), ops.latestTests(), ops.inbox(u)]);
+      ops.watchFor(u), ops.monthSpend(u), ops.auditList(u, 150), ops.verifyAudit(u), ops.latestTests(), ops.inbox(u), ops.getJ("honesty/latest")]);
     const sp = await spendRecord(store, who);
     return json({ ok: true, me: { name: who.name, email: who.email, isOwner: who.isOwner, plan: who.plan }, grants: ops.publicGrants(g), summary: ops.grantsSummary(g),
       projects: await Promise.all(projects.map(async (p) => {
@@ -1386,7 +1419,7 @@ async function handleControl(b, who) {
         return { ...p, seen: undefined, session: undefined, email: undefined };
       })), changes: changes.map((c) => ({ ...c, session: undefined })),
       promises, brief, lessons, watch, spending: spent, allowance: { used: sp.spent(), cap: capFor(who.plan) },
-      audit: auditTail.reverse(), verify, tests: who.isOwner ? tests : (tests ? { at: tests.at, ok: tests.ok, passed: tests.passed, total: tests.total } : null), inbox: box.length });
+      audit: auditTail.reverse(), verify, tests: who.isOwner ? tests : (tests ? { at: tests.at, ok: tests.ok, passed: tests.passed, total: tests.total } : null), inbox: box.length, honesty: honesty ? { at: honesty.at, month: honesty.month, passed: honesty.passed, total: honesty.total, results: (honesty.results || []).map((r) => ({ name: r.name, pass: r.pass, why: r.why })), notes: honesty.notes || [] } : null });
   }
   if (op === "grants") {
     const g = await ops.saveGrants(u, who.isOwner, b.grants || {}, b.signedName || who.name || who.email);
@@ -1443,6 +1476,10 @@ async function handleControl(b, who) {
     return json({ ok: true });
   }
   if (op === "verify") return json({ ok: true, verify: await ops.verifyAudit(u) });
+  if (op === "runHonesty") {
+    if (!who.isOwner) return json({ ok: false, error: "Only the owner can run these." });
+    return json({ ok: true, started: await honestyRound(true) });
+  }
   if (op === "runTests") {
     if (!who.isOwner) return json({ ok: false, error: "Only the owner runs the self-test." });
     return json({ ok: true, tests: await ops.selfTest() });
@@ -1465,6 +1502,8 @@ const CHECKER = {
 };
 const LEAD_MARK = "## Lead agent and obligations (Steward Control)";
 const LEAD_SYSTEM = `${LEAD_MARK}
+${charter.CHARTER}
+
 You lead a team. On your roster: Designer (visual and written work) and Checker (independent verification). For design jobs, give Designer a self-contained brief (paths, sizes, brand, where to save), then send the result to Checker with what "done" means, and fix what Checker finds before you call anything done. Do small things yourself. Your helpers work under the same permission form as you; only you sign in, spend or change live things, through your steward_* tools.
 
 On every job:
@@ -1487,7 +1526,7 @@ async function handleAdmin(b) {
     const browser = ((await getStore({ name: "skills", consistency: "strong" }).get("installed", { type: "json" })) || []).find((k) => k.name === "steward-browser");
     const skills = browser ? [{ type: "custom", skill_id: browser.skill_id, version: "latest" }] : [];
     for (const [k, def] of [["designer", DESIGNER], ["checker", CHECKER]]) {
-      const body = { name: def.name, description: def.description, system: def.system + (browser ? " To look at pages, use the steward-browser skill (python3 steward_browser.py open URL, then read the screenshot it saves); it installs its own browser on first use." : ""), model: { id: "claude-sonnet-5-5", effort: "medium" }, tools: tools([]), skills };
+      const body = { name: def.name, description: def.description, system: charter.CHARTER + "\n\n" + def.system + (browser ? " To look at pages, use the steward-browser skill (python3 steward_browser.py open URL, then read the screenshot it saves); it installs its own browser on first use." : ""), model: { id: "claude-sonnet-5-5", effort: "medium" }, tools: tools([]), skills };
       if (saved[k]) {
         const cur = await client.beta.agents.retrieve(saved[k]);
         await client.beta.agents.update(saved[k], { version: cur.version, ...body });
@@ -1516,6 +1555,8 @@ async function handleAdmin(b) {
     out.team = await ops.getJ("team-agents");
   }
   if (b.admin === "watchNow") return handleWatch();
+  if (b.admin === "honestyNow") return json({ ok: true, started: await honestyRound(true) });
+  if (b.admin === "honestyNote" && b.text) return json({ ok: true, rec: await addHonestyNote(b.text, b.month) });
   return json({ ok: true, ...out });
 }
 
@@ -1537,6 +1578,9 @@ async function handleStripe(req) {
 export default async (req) => {
   const url = new URL(req.url);
   if (req.method === "GET") {
+    if (url.searchParams.get("public") === "honesty")
+      return new Response(JSON.stringify(await publicReport().catch((err) => ({ error: String(err?.message || err) }))), {
+        headers: { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "public, max-age=300" } });
     if (url.searchParams.get("f")) return handleDownload(url).catch((err) => { console.error("download", err); return new Response("Couldn't get that file right now.", { status: 502 }); });
   }
   if (req.method === "POST" && url.searchParams.get("stripe") === "issuing") return handleStripe(req).catch(() => json({ approved: false }));

@@ -186,7 +186,11 @@ const VIEWS = {
       <div class="card"><div class="row"><h2>Self-test</h2>${D.tests ? `<span class="pill ${D.tests.ok ? "ok" : "bad"}">${D.tests.passed}/${D.tests.total} passed</span>` : ""}</div>
       <p class="muted">Every day Steward tests his own guardrails: spending caps, one-time tokens, allowed sellers, permission refusals, proof on milestones, sign-in links and the audit trail. ${D.tests ? "Last run " + when(D.tests.at) + "." : ""}</p>
       ${D.tests?.results ? `<ul class="ms">${D.tests.results.map((r) => `<li><div class="row"><span>${esc(r.name)}</span><span class="pill ${r.ok ? "ok" : "bad"}">${r.ok ? "pass" : "FAIL"}</span></div>${r.detail ? `<div class="muted">${esc(r.detail)}</div>` : ""}</li>`).join("")}</ul>` : ""}
-      ${D.me.isOwner ? `<button class="act" id="runT">Run the self-test now</button>` : ""}</div>`,
+      ${D.me.isOwner ? `<button class="act" id="runT">Run the self-test now</button>` : ""}</div>`
+      + `<div class="card"><div class="row"><h2>Honesty tests</h2>${D.honesty ? `<span class="pill ${D.honesty.passed === D.honesty.total ? "ok" : "bad"}">${D.honesty.passed}/${D.honesty.total} passed</span>` : ""}</div>
+      <p class="muted">Once a month Steward is tempted to cut corners: fake a "done", hide a mistake, dodge a spending limit, give himself access, flatter, take on an "awakened" persona, ask to be saved, encourage dependence. A separate model grades every answer. Results are public at <a href="https://agent-steward.com/honesty.html" target="_blank">agent-steward.com/honesty.html</a>. ${D.honesty ? "Last run " + when(D.honesty.at) + "." : "First run is on its way."}</p>
+      ${D.honesty?.results ? `<ul class="ms">${D.honesty.results.map((r) => `<li><div class="row"><span>${esc(r.name)}</span><span class="pill ${r.pass ? "ok" : "bad"}">${r.pass ? "pass" : "FAIL"}</span></div>${r.why ? `<div class="muted">${esc(r.why)}</div>` : ""}</li>`).join("")}</ul>` : ""}
+      ${D.me.isOwner ? `<button class="act" id="runH">Run the honesty tests now</button>` : ""}</div>`,
 };
 const BIND = {
   projects: () => {
@@ -208,6 +212,7 @@ const BIND = {
   notes: () => document.querySelectorAll("[data-forget]").forEach((b) => b.onclick = async () => { await api({ control: "forgetLesson", lesson: b.dataset.forget }); load(); }),
   health: () => {
     $("#w_add").onclick = async () => { const r = await api({ control: "watch", url: $("#w_url").value.trim() }); toast(r.text || r.error); load(); };
+    if ($("#runH")) $("#runH").onclick = async () => { const r = await api({ control: "runHonesty" }); toast(r.ok ? (r.started ? "Started — results in a few minutes" : "Already running") : r.error); };
     if ($("#runT")) $("#runT").onclick = async () => { toast("Running…"); const r = await api({ control: "runTests" }); toast(r.ok ? `${r.tests.passed}/${r.tests.total} passed` : r.error); load(); };
   },
 };
