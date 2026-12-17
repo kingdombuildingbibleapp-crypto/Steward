@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # Intel Mac machines: a separate, less crowded pool than the Apple-chip ones. It still builds both Mac versions.
+          - os: macos-15-intel
             cmd: dist:mac
           - os: windows-latest
             cmd: dist:win
@@ -39,6 +40,8 @@ jobs:
           if-no-files-found: error
   release:
     needs: build
+    # Publish whatever finished: a slow Mac build never holds back the Windows download.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
