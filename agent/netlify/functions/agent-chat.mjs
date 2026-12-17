@@ -669,6 +669,67 @@ const TOOL_WORDS = { get_weather: "Checking the weather…", queue_task: "Handin
   inbox_search: "Searching your inbox…", inbox_read: "Reading the email…", email_send: "Sending the email…",
   send_text: "Sending the text…", place_call: "Placing the call…", call_status: "Checking the call…", update_plan: "Planning…" };
 
+// What he's doing, as Claude shows it: thinking, each step with what it touched, and tokens used.
+const clip = (x, n = 140) => { const t = String(x ?? "").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1) + "…" : t; };
+function stepDetail(name, input = {}) {
+  const i = input || {};
+  if (i.command) return clip(i.command);
+  if (i.query) return clip(i.query);
+  if (i.url) return clip(i.url);
+  if (i.file_path || i.path) return clip(i.file_path || i.path);
+  if (i.pattern) return clip(i.pattern);
+  if (name === "steward_project") return clip([i.action, i.milestone].filter(Boolean).join(": "));
+  if (name === "steward_record_change") return clip([i.phase, i.what].filter(Boolean).join(": "));
+  if (name === "steward_archive") return clip(i.query || i.id);
+  if (name === "email_send") return clip(i.to || i.subject);
+  if (name === "calendar_create" || name === "calendar_change") return clip(i.title || i.summary);
+  if (name === "send_text" || name === "place_call") return clip(i.to);
+  if (i.location || i.city) return clip(i.location || i.city);
+  return "";
+}
+function activity(send) {
+  const t0 = Date.now();
+  const steps = new Map();
+  const usage = { in: 0, out: 0, cached: 0 };
+  let n = 0;
+  return {
+    usage, t0,
+    count: () => steps.size,
+    step(key, label, detail = "") {
+      const id = "s" + (++n);
+      steps.set(String(key || id), { id, label: label.replace(/…$/, ""), detail, state: "run", at: Date.now() - t0 });
+      send({ t: "step", id, s: label.replace(/…$/, ""), detail, state: "run" });
+      return id;
+    },
+    end(key, ok = true) {
+      let st = steps.get(String(key));
+      if (!st) st = [...steps.values()].reverse().find((x) => x.state === "run");
+      if (!st || st.state !== "run") return;
+      st.state = ok ? "ok" : "err";
+      st.ms = Date.now() - t0 - st.at;
+      send({ t: "step", id: st.id, s: st.label, detail: st.detail, state: st.state, ms: st.ms });
+    },
+    endAll() { for (const [k, v] of steps) if (v.state === "run") this.end(k, true); },
+    add(u = {}) {
+      usage.in += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+      usage.cached += u.cache_read_input_tokens || 0;
+      usage.out += u.output_tokens || 0;
+      send({ t: "usage", ...usage, ms: Date.now() - t0 });
+    },
+    think(d) { if (d) send({ t: "think", d }); },
+    // Thinking is a row of its own: "Thinking 6s" while it runs, "Thought for 6s" after.
+    thinking(on) {
+      if (on && !this._tk) { this._tk = "think" + n; this.step(this._tk, "Thinking"); }
+      else if (!on && this._tk) {
+        const st = steps.get(this._tk);
+        if (st) { st.label = "Thought"; }
+        this.end(this._tk, true); this._tk = null;
+      }
+    },
+    summary() { return { usage: { ...usage }, steps: [...steps.values()].map(({ label, detail, state, at, ms }) => ({ label, detail, state, at, ms: ms || 0 })), ms: Date.now() - t0 }; },
+  };
+}
+
 function handleStream(b, who) {
   const enc = new TextEncoder();
   let closed = false;
@@ -701,6 +762,11 @@ async function streamTurn(b, who, send) {
   const [before, opsText] = await Promise.all([store.get(chatKey, { type: "json" }).catch(() => null), ops.opsContext(userKey(who.email), who.isOwner).catch(() => "")]);
   b._ops = await charterContext(b, who, opsText);
   const learning = learnFromCorrection(client, who, b);
+  // Every reply carries what he did to get there; "done" gets the totals.
+  const raw = send;
+  const act = activity(raw);
+  b._act = act;
+  send = (o) => { if (o.t === "done") { act.endAll(); o = { ...o, activity: act.summary() }; } if (o.t === "reset") act.thinking(false); raw(o); };
   try { await streamTurnInner(b, who, send, client, store, chatKey, before); }
   finally { await learning; }
 }
@@ -734,6 +800,7 @@ async function streamTurnInner(b, who, send, client, store, chatKey, before) {
 
 // The quick brain, streamed: steward-connect prepares the request and runs his tools; the words come from here.
 async function streamQuick(b, who, send) {
+  const act = b._act || activity(() => {});
   const notes = await quickMemory(b, who);
   if (notes === null) return null;
   const headers = { "content-type": "application/json", "x-steward-internal": env("STEWARD_INTERNAL_SECRET") };
@@ -749,9 +816,15 @@ async function streamQuick(b, who, send) {
     let messages = bodyReq.messages.slice();
     let shown = "";
     let retried = false;
+    // Ask for his thinking as text, so the app can show it like Claude does (models that think by default included).
+    if (!bodyReq.thinking) bodyReq.thinking = { type: "adaptive", display: "summarized" };
+    else if (bodyReq.thinking.type !== "disabled") bodyReq.thinking = { ...bodyReq.thinking, display: "summarized" };
+    if (b.debugStream) send({ t: "dbg", model: req.model, thinking: bodyReq.thinking || null });
     for (let turn = 0; turn < 8; turn++) {
-      const r = await streamMessages({ ...bodyReq, messages }, (d) => { shown += d; send({ t: "text", d }); }, (st) => send({ t: "status", s: st }));
+      const r = await streamMessages({ ...bodyReq, messages }, (d) => { shown += d; send({ t: "text", d }); }, (st) => send({ t: "status", s: st }), act);
       if (r.error) {
+        if (b.debugStream) send({ t: "dbg", model: req.model, status: r.status, error: String(r.error).slice(0, 300) });
+        if (r.status === 400 && bodyReq.thinking?.display && /display/i.test(r.error)) { delete bodyReq.thinking.display; turn--; continue; }
         if (r.status === 400 && bodyReq.thinking && /thinking/i.test(r.error)) { delete bodyReq.thinking; turn--; continue; }
         if (r.status === 400 && bodyReq.output_config && /output_config|effort/i.test(r.error)) { delete bodyReq.output_config; turn--; continue; }
         if (/credit balance/i.test(r.error)) return "My brain is out of credits right now. Top up the Anthropic account (console.anthropic.com → Plans & Billing) and I'll be straight back.";
@@ -759,13 +832,16 @@ async function streamQuick(b, who, send) {
         return shown || "Had trouble answering just now.";
       }
       fetch(CONNECT_ASK(), { method: "POST", headers, body: JSON.stringify({ ...base, streamUsage: { model: req.model, usage: r.usage } }) }).catch(() => {});
+      act.add(r.usage);
       if (r.stop === "pause_turn") { messages = messages.concat([{ role: "assistant", content: r.content }]); continue; }
       if (r.stop === "tool_use") {
         messages = messages.concat([{ role: "assistant", content: r.content }]);
         const results = [];
         for (const block of r.content.filter((x) => x.type === "tool_use")) {
           send({ t: "status", s: TOOL_WORDS[block.name] || "Working on it…" });
+          act.step(block.id, TOOL_WORDS[block.name] || "Using " + block.name.replace(/_/g, " "), stepDetail(block.name, block.input));
           const tr = await fetch(CONNECT_ASK(), { method: "POST", headers, body: JSON.stringify({ ...base, streamTool: block }) }).then((x) => x.json()).catch(() => null);
+          act.end(block.id, !!tr?.result && !tr.result.is_error);
           results.push(tr?.result || { type: "tool_result", tool_use_id: block.id, content: "That tool didn't answer just now.", is_error: true });
         }
         if (shown && !/\s$/.test(shown)) { shown += "\n\n"; send({ t: "text", d: "\n\n" }); }
@@ -793,7 +869,7 @@ async function streamQuick(b, who, send) {
 
 // One streamed Messages call. Calls onText for each piece of answer text, and rebuilds the full content blocks
 // (thinking, tool calls, search results) so the conversation can carry on after a tool call.
-async function streamMessages(body, onText, onStatus) {
+async function streamMessages(body, onText, onStatus, act = null) {
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-api-key": env("ANTHROPIC_API_KEY"), "anthropic-version": "2023-06-01" },
@@ -825,7 +901,7 @@ async function streamMessages(body, onText, onStatus) {
       else if (ev.type === "content_block_start") {
         const cb = { ...ev.content_block };
         if (cb.type === "text") cb.text = cb.text || "";
-        if (cb.type === "thinking") { cb.thinking = cb.thinking || ""; onStatus("Thinking…"); }
+        if (cb.type === "thinking") { cb.thinking = cb.thinking || ""; onStatus("Thinking…"); act?.thinking(true); }
         if (cb.type === "tool_use" || cb.type === "server_tool_use") { jsonBuf[ev.index] = ""; }
         if (cb.type === "server_tool_use") onStatus(cb.name === "web_search" ? "Searching the web…" : cb.name === "code_execution" ? "Running code…" : "Working…");
         blocks[ev.index] = cb;
@@ -833,13 +909,16 @@ async function streamMessages(body, onText, onStatus) {
         const cb = blocks[ev.index]; const d = ev.delta || {};
         if (!cb) continue;
         if (d.type === "text_delta") { cb.text += d.text; onText(d.text); }
-        else if (d.type === "thinking_delta") cb.thinking += d.thinking;
+        else if (d.type === "thinking_delta") { cb.thinking += d.thinking; act?.think(d.thinking); }
         else if (d.type === "signature_delta") cb.signature = d.signature;
         else if (d.type === "input_json_delta") jsonBuf[ev.index] += d.partial_json;
         else if (d.type === "citations_delta") (cb.citations = cb.citations || []).push(d.citation);
       } else if (ev.type === "content_block_stop") {
         const cb = blocks[ev.index];
         if (cb && (cb.type === "tool_use" || cb.type === "server_tool_use")) { try { cb.input = jsonBuf[ev.index] ? JSON.parse(jsonBuf[ev.index]) : {}; } catch { cb.input = {}; } }
+        if (cb?.type === "thinking") act?.thinking(false);
+        if (cb?.type === "server_tool_use") act?.step(cb.id, cb.name === "web_search" ? "Searching the web" : cb.name === "web_fetch" ? "Reading a web page" : cb.name === "code_execution" ? "Running code" : "Working", stepDetail(cb.name, cb.input));
+        if (cb && /_tool_result$/.test(cb.type || "") && cb.tool_use_id) act?.end(cb.tool_use_id, !(cb.content?.type || "").includes("error"));
       } else if (ev.type === "message_delta") {
         stop = ev.delta?.stop_reason || stop;
         Object.assign(usage, ev.usage || {});
@@ -853,6 +932,7 @@ async function streamMessages(body, onText, onStatus) {
 
 // His computer, streamed: open the session's live feed first, then send the message, and pass his words on as he writes.
 async function streamComputer(b, who, client, store, chatKey, P, send) {
+  const act = b._act || activity(() => {});
   const cap = Math.min(Number(env("STREAM_MAX_MS") || 150000), 600000);
   const t0 = Date.now();
   const stream = await client.beta.sessions.events.stream(P.session.id, { event_deltas: ["agent.message"] });
@@ -885,12 +965,26 @@ async function streamComputer(b, who, client, store, chatKey, P, send) {
       if (!ours) continue;
       if (e.type === "agent.custom_tool_use" && ops.OPS_NAMES.has(e.name)) {
         send({ t: "status", s: OPS_STATUS[e.name] || "Working…" });
+        act.step(e.id, OPS_STATUS[e.name] || "Working", stepDetail(e.name, e.input));
         const got = await settleOps(client, P.session.id, [e], opsCtx(who, b));
+        act.end(e.id, true);
         for (const a of got) opsAsks.push({ ...a.e, _ask: a.text });
       }
-      if (e.type === "span.model_request_start") send({ t: "status", s: "Thinking…" });
-      if (e.type === "agent.tool_use") { send({ t: "status", s: TOOL_STATUS[e.name] || "Working…" }); if (e.name === "write" || e.name === "edit" || e.name === "bash") wrote = true; }
-      if (e.type === "agent.mcp_tool_use") send({ t: "status", s: `Using ${ALL_OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name}…` });
+      if (e.type === "span.model_request_start") { send({ t: "status", s: "Thinking…" }); act.thinking(true); }
+      if (e.type === "span.model_request_end") { act.thinking(false); if (e.model_usage) act.add(e.model_usage); }
+      if (e.type === "agent.tool_use") {
+        send({ t: "status", s: TOOL_STATUS[e.name] || "Working…" });
+        act.step(e.id, TOOL_STATUS[e.name] || "Using " + e.name, stepDetail(e.name, e.input));
+        if (e.name === "write" || e.name === "edit" || e.name === "bash") wrote = true;
+      }
+      if (e.type === "agent.mcp_tool_use") {
+        const label = `Using ${ALL_OWNER_MCP.find((m) => m.name === e.mcp_server_name)?.label || e.mcp_server_name}`;
+        send({ t: "status", s: label + "…" });
+        act.step(e.id, label, clip(String(e.name || "").replace(/_/g, " ")));
+      }
+      if (e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result") act.end(e.tool_use_id || e.mcp_tool_use_id || "", !e.is_error);
+      if (e.type === "session.thread_created") act.step(e.id, "Bringing in " + (e.agent_name || e.name || e.session_thread?.agent?.name || "a helper"), "");
+      if (e.type === "session.thread_status_idle" || e.type === "session.thread_status_terminated") act.end("", e.type.endsWith("idle"));
       if (e.type === "agent.message") {
         const full = (e.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
         const shown = previews.get(e.id);
@@ -1021,7 +1115,7 @@ async function handlePoll(b, who) {
 const OPS_STATUS = { steward_archive: "Looking through your past work…", steward_project: "Updating the project receipt…", steward_record_change: "Recording the change…", steward_promise: "Noting the promise…",
   steward_brief: "Updating your brief…", steward_learn: "Learning from that…", steward_watch_site: "Setting up the watchdog…", steward_request_signin: "Getting a sign-in ready…",
   steward_request_purchase: "Checking your spending limits…", steward_redeem_token: "Preparing the payment…", steward_permissions: "Checking your permissions…" };
-const TOOL_STATUS = { bash: "Running code…", write: "Writing a file…", edit: "Editing a file…", read: "Reading…",
+const TOOL_STATUS = { bash: "Running a command…", write: "Writing a file…", edit: "Editing a file…", read: "Reading a file…",
   glob: "Looking through files…", grep: "Searching files…", web_search: "Searching the web…", web_fetch: "Reading a web page…" };
 
 // Download links: signed, so only the person who got the link can open the file (good for 30 days).
