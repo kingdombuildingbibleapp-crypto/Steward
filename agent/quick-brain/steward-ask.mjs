@@ -1283,6 +1283,16 @@ export const handler = async (event) => {
       if (!who) who = "there";
     }
   }
+  // The watchdog on steward-agent reads a person's alert emails (failed deploys, usage limits, billing) from their OWN Gmail.
+  if (body.mailWatch) {
+    const secret = env("STEWARD_INTERNAL_SECRET");
+    const got = String(hdr["x-steward-internal"] || hdr["X-Steward-Internal"] || "");
+    if (!secret || got.length !== secret.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(secret))) return jsonResp({ ok: false, error: "forbidden" }, 403);
+    const mw = body.mailWatch, em = String(mw.email || "").toLowerCase();
+    if (mw.read) { const t = await runSvcTool("inbox_read", { id: String(mw.read) }, { email: em }); try { return jsonResp({ ok: true, mail: JSON.parse(t) }); } catch { return jsonResp({ ok: false, error: String(t).slice(0, 200) }); } }
+    const out = await runSvcTool("inbox_search", { query: String(mw.query || ""), max: Number(mw.max) || 15 }, { email: em });
+    try { const j = JSON.parse(out); return jsonResp({ ok: true, inbox: j.inbox, messages: j.messages || [] }); } catch { return jsonResp({ ok: false, error: String(out).slice(0, 200) }); }
+  }
   if (!who && OWNER_KEY) return jsonResp({ reply: `This is a private line. Sign in to talk to Steward.`, auth: false });
   const email = (() => { if (isOwner && !token) return env("OWNER_EMAIL").toLowerCase(); const p = token ? verifyToken(token) : null; return p && p.email ? p.email.toLowerCase() : ""; })();
   const KEY = env("Anthropic_API_Key", "ANTHROPIC_API_KEY", "anthropic_api_key");

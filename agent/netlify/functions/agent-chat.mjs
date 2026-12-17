@@ -761,6 +761,7 @@ async function streamTurn(b, who, send) {
   const chatKey = chatKeyFor(who, b);
   const [before, opsText] = await Promise.all([store.get(chatKey, { type: "json" }).catch(() => null), ops.opsContext(userKey(who.email), who.isOwner).catch(() => "")]);
   b._ops = await charterContext(b, who, opsText);
+  rememberMailUser(who.email).catch(() => {});
   const learning = learnFromCorrection(client, who, b);
   // Every reply carries what he did to get there; "done" gets the totals.
   const raw = send;
@@ -1426,6 +1427,66 @@ async function checkSites(deadline) {
   }
 }
 
+// Alert emails: failed deploys, usage limits, billing problems, app reviews — read from the person's own Gmail.
+const ALERT_QUERY = 'newer_than:3d (from:vercel.com OR from:netlify.com OR from:github.com OR from:codemagic.io OR from:apple.com OR from:stripe.com OR from:anthropic.com OR from:twilio.com OR from:cloudflare.com OR from:supabase.com OR from:convex.dev OR from:render.com OR from:railway.app OR from:fly.io OR from:godaddy.com OR from:namecheap.com OR from:google.com OR from:elevenlabs.io OR from:resend.com OR from:expo.dev) (failed OR failure OR error OR limit OR usage OR exceeded OR suspended OR paused OR "action required" OR declined OR expired OR expiring OR expires OR down OR outage OR rejected OR overdue OR "past due" OR warning OR quota)';
+async function mailTargets() {
+  const list = (await ops.getJ("mailwatch/emails")) || [];
+  const owner = env("OWNER_EMAIL").toLowerCase();
+  return [...new Set([owner, ...list].filter(Boolean))];
+}
+async function rememberMailUser(email) {
+  if (!email) return;
+  const e = email.toLowerCase();
+  const list = (await ops.getJ("mailwatch/emails")) || [];
+  if (!list.includes(e)) await ops.setJ("mailwatch/emails", [...list, e].slice(-500));
+}
+async function checkAlertMail(deadline, force = false) {
+  const client = new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
+  const headers = { "content-type": "application/json", "x-steward-internal": env("STEWARD_INTERNAL_SECRET") };
+  const report = [];
+  for (const email of await mailTargets()) {
+    if (Date.now() > deadline) break;
+    const u = userKey(email);
+    const rec = (await ops.getJ(`alerts/${u}`)) || { items: [], seen: [] };
+    if (!force && rec.tried && Date.now() - Date.parse(rec.tried) < 15 * 60 * 1000) continue;
+    rec.tried = ops.now();
+    const r = await fetch(CONNECT_ASK(), { method: "POST", headers, body: JSON.stringify({ mailWatch: { email, query: ALERT_QUERY, max: 20 } }) }).then((x) => x.json()).catch(() => null);
+    if (!r || !r.ok) {
+      rec.error = (r && r.error) || "no answer";
+      const today = new Date().toISOString().slice(0, 10);
+      if (/expired|isn't connected|isn't set up/i.test(rec.error) && rec.errorTold !== today) {
+        rec.errorTold = today;
+        await ops.notify(u, "", "⚠️ I can't read your alert emails right now (" + rec.error.replace(/\.$/, "") + "), so I can't see failed deploys, usage limits or billing warnings. Fix: agent-steward.com → Connectors → Gmail → Connect. Once it's back I'll check straight away.");
+      }
+      await ops.setJ(`alerts/${u}`, rec); report.push({ email: email.replace(/(.).*@/, "$1…@"), error: rec.error }); continue; }
+    rec.error = null; rec.checked = ops.now();
+    const fresh = (r.messages || []).filter((m) => !rec.seen.includes(m.id));
+    rec.seen = [...rec.seen, ...fresh.map((m) => m.id)].slice(-400);
+    let found = [];
+    if (fresh.length) {
+      const list = fresh.map((m, i) => `${i + 1}. From: ${m.from}\nSubject: ${m.subject}\nDate: ${m.date}\n${m.snippet}`).join("\n\n");
+      try {
+        const res = await client.messages.create({ model: "claude-haiku-5-5", max_tokens: 1500,
+          system: "You sort a person's service emails. Keep ONLY real problems or warnings they must know about: failed or errored deployments/builds, usage or quota limits reached or near, suspended/paused accounts or sites, failed or declined payments, expiring domains/cards/certificates, app review rejections, security alerts, outages. Drop marketing, newsletters, receipts that are fine, successful deploys, and routine notices. Reply with JSON only: {\"alerts\":[{\"n\":<number>,\"service\":\"Vercel\",\"what\":\"one plain sentence: what happened, which project/site, and the number if there is one (e.g. 3 preview deploys of kbsb-deploy failed on branch x; usage at 90% of the free limit)\",\"urgent\":true|false}]}",
+          messages: [{ role: "user", content: list }] });
+        const txt = res.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+        const j = JSON.parse(txt.slice(txt.indexOf("{"), txt.lastIndexOf("}") + 1));
+        found = (j.alerts || []).map((a) => { const m = fresh[(a.n || 0) - 1] || {}; return { id: m.id, service: String(a.service || "").slice(0, 40), what: String(a.what || m.subject || "").slice(0, 300), urgent: !!a.urgent, at: ops.now(), mailAt: m.date || "", status: "open" }; });
+      } catch (err) {
+        found = fresh.filter((m) => /fail|limit|usage|suspend|declin|exceed|expir|reject/i.test(m.subject)).map((m) => ({ id: m.id, service: (m.from.match(/@([\w.-]+)/) || [, "email"])[1], what: m.subject, urgent: true, at: ops.now(), mailAt: m.date, status: "open" }));
+      }
+    }
+    if (found.length) {
+      rec.items = [...rec.items, ...found].slice(-60);
+      await ops.notify(u, "", `🚨 **Heads up from your accounts** (read from your email just now):\n` + found.map((a) => `- **${a.service}:** ${a.what}`).join("\n") + `\n\nSay "look into it" and I'll dig in.`);
+      await ops.audit(u, "alerts.found", { n: found.length, services: [...new Set(found.map((a) => a.service))] });
+    }
+    await ops.setJ(`alerts/${u}`, rec);
+    report.push({ email: email.replace(/(.).*@/, "$1…@"), read: (r.messages || []).length, fresh: fresh.length, alerts: found.length });
+  }
+  return report;
+}
+
 async function duePromises() {
   const today = new Date().toISOString().slice(0, 10);
   for (const k of await ops.listKeys("promise/")) {
@@ -1455,6 +1516,7 @@ async function handleWatch() {
   }
   await ops.setJ("bg-active", keep);
   await checkSites(deadline).catch((err) => console.error("sites", err?.message));
+  await checkAlertMail(deadline + 6000).catch((err) => console.error("alerts", err?.message));
   await duePromises().catch(() => {});
   const last = await ops.latestTests();
   if (!last || Date.now() - Date.parse(last.at) > 24 * 3600 * 1000) {
@@ -1683,6 +1745,8 @@ async function handleAdmin(b) {
     return json({ ok: true, lessons: await ops.lessonsFor(u), profile: (await archive.profileFor(u))?.profile });
   }
   if (b.admin === "importStatus" && b.email) { const u = userKey(String(b.email).toLowerCase()); return json({ status: await ops.getJ(`import-status/${u}`), profile: await archive.profileFor(u), index: await archive.archiveIndex(u) }); }
+  if (b.admin === "alertsNow") return json({ ok: true, report: await checkAlertMail(Date.now() + 20000, true) });
+  if (b.admin === "alertsFor") { const r = await ops.getJ(`alerts/${userKey(String(b.email || env("OWNER_EMAIL")).toLowerCase())}`); return json({ ok: true, items: r?.items || [], checked: r?.checked, error: r?.error }); }
   if (b.admin === "honestyNow") return json({ ok: true, started: await honestyRound(true) });
   if (b.admin === "honestyNote" && b.text) return json({ ok: true, rec: await addHonestyNote(b.text, b.month) });
   return json({ ok: true, ...out });

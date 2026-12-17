@@ -156,6 +156,12 @@ export async function opsContext(u, isOwner) {
   if (open.length) parts.push("Promises you made them, still open:\n" + open.slice(-15).map((p) => `- ${p.promise} (check by ${p.check_by})`).join("\n"));
   const act = projects.filter((p) => !["done", "stopped"].includes(p.status));
   if (act.length) parts.push("Projects you own for them:\n" + act.slice(-8).map((p) => `- ${p.title}: ${p.milestones.filter((m) => m.status === "done").length}/${p.milestones.length} milestones, ${p.status}`).join("\n"));
+  const [watch, alerts] = await Promise.all([watchFor(u), getJ(`alerts/${u}`)]);
+  if (watch.length) parts.push("Their sites (your uptime check, every ~10 minutes — this only tells you a page loads, NOT whether deploys succeed or limits are near):\n" + watch.slice(0, 20).map((w) => `- ${w.name}: ${w.status || "pending"}${w.code ? ` (${w.code})` : ""}${w.lastCheck ? `, checked ${w.lastCheck}` : ""}`).join("\n"));
+  const recent = (alerts?.items || []).filter((a) => Date.now() - Date.parse(a.at) < 7 * 86400000);
+  if (recent.length) parts.push("Alerts from their accounts (failed deploys, usage limits, billing, from their email — read in the last 7 days; ALWAYS mention open ones when asked how things are, and never say \"all fine\" while one is open):\n" + recent.slice(-15).map((a) => `- ${a.at.slice(0, 16)} [${a.service}] ${a.what}${a.status === "open" ? " (open)" : " (" + a.status + ")"}`).join("\n"));
+  else if (alerts?.checked) parts.push(`Alert emails: none in the last 7 days (inbox last read ${alerts.checked.slice(0, 16)}).`);
+  else parts.push("Alert emails: not being read yet (their Gmail isn't connected), so you can't see failed deploys or usage warnings. Say so plainly if asked about site health.");
   parts.push("Their permission form (enforced; the steward_* tools refuse anything outside it):\n" + grantsSummary(g));
   return parts.join("\n\n");
 }
