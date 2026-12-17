@@ -1730,6 +1730,26 @@ async function handleAdmin(b) {
     out.team = await ops.getJ("team-agents");
   }
   if (b.admin === "watchNow") return handleWatch();
+  if (b.admin === "memoryPut" && b.path && b.content) {
+    const email = String(b.email || env("OWNER_EMAIL")).toLowerCase();
+    const storeId = await memoryFor(client, { email });
+    let existing = null;
+    for await (const m of client.beta.memoryStores.memories.list(storeId, { path_prefix: "/", view: "basic" })) { if (m.path === b.path) { existing = m; break; } }
+    if (existing) await client.beta.memoryStores.memories.update(existing.id, { memory_store_id: storeId, content: String(b.content) });
+    else await client.beta.memoryStores.memories.create(storeId, { path: String(b.path), content: String(b.content) });
+    const paths = [];
+    for await (const m of client.beta.memoryStores.memories.list(storeId, { path_prefix: "/", view: "basic" })) paths.push(m.path);
+    return json({ ok: true, updated: !!existing, paths });
+  }
+  if (b.admin === "recent") {
+    const email = String(b.email || env("OWNER_EMAIL")).toLowerCase(), u = userKey(email);
+    const st = getStore({ name: "agent-chat", consistency: "strong" });
+    const { blobs } = await st.list({ prefix: `chat/${u}/` });
+    const chats = [];
+    for (const bl of blobs) { const c = await st.get(bl.key, { type: "json" }).catch(() => null); if (c) chats.push({ key: bl.key.slice(-8), ...c }); }
+    const runs = ((await ops.getJ("bg-active")) || []).filter((r) => r.u === u);
+    return json({ ok: true, chats: chats.map((c) => JSON.stringify(c).slice(0, 2500)), runs, projects: (await ops.projectsFor(u)).slice(-5), inbox: (await ops.inbox(u)).slice(-8), audit: (await ops.auditList(u, 25)) });
+  }
   if (b.admin === "importFor" && b.email) return json(await startImport(userKey(String(b.email).toLowerCase()), b.data));
   if (b.admin === "contextFor" && b.email) {
     const email = String(b.email).toLowerCase();

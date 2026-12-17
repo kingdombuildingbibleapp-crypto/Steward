@@ -1595,7 +1595,8 @@ export const handler = async (event) => {
   const longKind = (!IS_WORKER && cmd) ? (hasData ? "research" : noJob ? "" : (body.code && (isCodeAsk(q) || q.length > 200)) ? "code" : isLongAsk(q)) : "";
   // The owner's big jobs run on his Claude plan (flat monthly, like Claude Code) instead of the pay-per-use API:
   // queued here, picked up by his hourly work runner, and the result is posted back into this same chat.
-  const planKind = isOwner && body.planwork !== false && !attachments.length && cmd && !IS_WORKER ? (/\b(right now|now please|asap|immediately)\b/i.test(q) ? "" : (longKind || (/\b(run it on my plan|on my (claude )?plan|take your time|no rush|overnight|by tomorrow|when you get a chance)\b/i.test(q) ? "deep" : ""))) : "";
+  // Only while a runner is actually switched on (env STEWARD_PLAN_RUNNER=on); otherwise he does the job himself, now.
+  const planKind = env("STEWARD_PLAN_RUNNER") === "on" && isOwner && body.planwork !== false && !attachments.length && cmd && !IS_WORKER ? (/\b(right now|now please|asap|immediately)\b/i.test(q) ? "" : (longKind || (/\b(run it on my plan|on my (claude )?plan|take your time|no rush|overnight|by tomorrow|when you get a chance)\b/i.test(q) ? "deep" : ""))) : "";
   if (planKind) {
     const id = "pw" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
     const chat = String(body.chat || "").replace(/[^\w-]/g, "").slice(0, 60);
