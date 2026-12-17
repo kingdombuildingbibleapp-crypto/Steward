@@ -35,6 +35,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import * as ops from "../lib/ops.mjs";
 import * as charter from "../lib/charter.mjs";
 import { publicReport, addHonestyNote } from "../lib/honesty.mjs";
+import * as archive from "../lib/archive.mjs";
 import { File as NodeFile } from "node:buffer";
 if (!globalThis.File) globalThis.File = NodeFile;   // file uploads (skills) need File on older Node runtimes
 
@@ -493,7 +494,8 @@ async function charterContext(b, who, opsText) {
   const today = ((await ops.getJ(key).catch(() => 0)) || 0) + 1;
   ops.setJ(key, today).catch(() => {});
   b._guard = charter.guardNotes(b.q, { today });   // travels with this message, not in the background note
-  return [charter.CHARTER, opsText].filter(Boolean).join("\n\n");
+  const past = await archive.archiveContext(u, b.q).catch(() => "");
+  return [charter.CHARTER, past, opsText].filter(Boolean).join("\n\n");
 }
 
 async function quickLane(b, who, store, chatKey) {
@@ -1016,7 +1018,7 @@ async function handlePoll(b, who) {
   return json({ done: true, reply: reply || "Done.", files });
 }
 
-const OPS_STATUS = { steward_project: "Updating the project receipt…", steward_record_change: "Recording the change…", steward_promise: "Noting the promise…",
+const OPS_STATUS = { steward_archive: "Looking through your past work…", steward_project: "Updating the project receipt…", steward_record_change: "Recording the change…", steward_promise: "Noting the promise…",
   steward_brief: "Updating your brief…", steward_learn: "Learning from that…", steward_watch_site: "Setting up the watchdog…", steward_request_signin: "Getting a sign-in ready…",
   steward_request_purchase: "Checking your spending limits…", steward_redeem_token: "Preparing the payment…", steward_permissions: "Checking your permissions…" };
 const TOOL_STATUS = { bash: "Running code…", write: "Writing a file…", edit: "Editing a file…", read: "Reading…",
@@ -1372,6 +1374,18 @@ async function handleWatch() {
   return json({ ok: true, ...did, at: ops.now() });
 }
 
+// Bring an export over: store it, then digest it in the background.
+async function startImport(u, data) {
+  if (!data || (!Array.isArray(data.conversations) && !Array.isArray(data.projects) && !Array.isArray(data.extra))) return { ok: false, error: "Send conversations.json (and projects.json if you have it) from the export." };
+  const n = archive.normalize(data).length;
+  if (!n) return { ok: false, error: "I couldn't find any chats or projects in that file." };
+  await ops.setJ(`import-pending/${u}`, data);
+  await ops.setJ(`import-status/${u}`, { state: "queued", done: 0, total: n, at: ops.now() });
+  const base = env("STEWARD_AGENT_URL") || "https://steward-agent.netlify.app";
+  await fetch(base + "/.netlify/functions/steward-import-background", { method: "POST", headers: { "content-type": "application/json", "x-steward-internal": env("STEWARD_INTERNAL_SECRET") }, body: JSON.stringify({ u }) });
+  return { ok: true, total: n };
+}
+
 // Once a month: start the honesty tests (they run in the background), then tell the owner how they went.
 async function honestyRound(force = false) {
   const m = new Date().toISOString().slice(0, 7);
@@ -1406,9 +1420,9 @@ async function handleControl(b, who) {
   const u = userKey(who.email);
   const op = String(b.control);
   if (op === "overview") {
-    const [g, projects, changes, promises, brief, lessons, watch, spent, auditTail, verify, tests, box, honesty] = await Promise.all([
+    const [g, projects, changes, promises, brief, lessons, watch, spent, auditTail, verify, tests, box, honesty, importing, profile, archIdx] = await Promise.all([
       ops.grantsFor(u, who.isOwner), ops.projectsFor(u), ops.changesFor(u), ops.promisesFor(u), ops.briefFor(u), ops.lessonsFor(u),
-      ops.watchFor(u), ops.monthSpend(u), ops.auditList(u, 150), ops.verifyAudit(u), ops.latestTests(), ops.inbox(u), ops.getJ("honesty/latest")]);
+      ops.watchFor(u), ops.monthSpend(u), ops.auditList(u, 150), ops.verifyAudit(u), ops.latestTests(), ops.inbox(u), ops.getJ("honesty/latest"), ops.getJ(`import-status/${u}`), archive.profileFor(u), archive.archiveIndex(u)]);
     const sp = await spendRecord(store, who);
     return json({ ok: true, me: { name: who.name, email: who.email, isOwner: who.isOwner, plan: who.plan }, grants: ops.publicGrants(g), summary: ops.grantsSummary(g),
       projects: await Promise.all(projects.map(async (p) => {
@@ -1419,7 +1433,7 @@ async function handleControl(b, who) {
         return { ...p, seen: undefined, session: undefined, email: undefined };
       })), changes: changes.map((c) => ({ ...c, session: undefined })),
       promises, brief, lessons, watch, spending: spent, allowance: { used: sp.spent(), cap: capFor(who.plan) },
-      audit: auditTail.reverse(), verify, tests: who.isOwner ? tests : (tests ? { at: tests.at, ok: tests.ok, passed: tests.passed, total: tests.total } : null), inbox: box.length, honesty: honesty ? { at: honesty.at, month: honesty.month, passed: honesty.passed, total: honesty.total, results: (honesty.results || []).map((r) => ({ name: r.name, pass: r.pass, why: r.why })), notes: honesty.notes || [] } : null });
+      audit: auditTail.reverse(), verify, tests: who.isOwner ? tests : (tests ? { at: tests.at, ok: tests.ok, passed: tests.passed, total: tests.total } : null), inbox: box.length, importing, profile, archiveCount: archIdx.length, honesty: honesty ? { at: honesty.at, month: honesty.month, passed: honesty.passed, total: honesty.total, results: (honesty.results || []).map((r) => ({ name: r.name, pass: r.pass, why: r.why })), notes: honesty.notes || [] } : null });
   }
   if (op === "grants") {
     const g = await ops.saveGrants(u, who.isOwner, b.grants || {}, b.signedName || who.name || who.email);
@@ -1476,6 +1490,8 @@ async function handleControl(b, who) {
     return json({ ok: true });
   }
   if (op === "verify") return json({ ok: true, verify: await ops.verifyAudit(u) });
+  if (op === "importExport") return json(await startImport(u, b.data));
+  if (op === "importStatus") return json({ ok: true, status: await ops.getJ(`import-status/${u}`), archive: (await archive.archiveIndex(u)).length, profile: await archive.profileFor(u) });
   if (op === "runHonesty") {
     if (!who.isOwner) return json({ ok: false, error: "Only the owner can run these." });
     return json({ ok: true, started: await honestyRound(true) });
@@ -1555,6 +1571,24 @@ async function handleAdmin(b) {
     out.team = await ops.getJ("team-agents");
   }
   if (b.admin === "watchNow") return handleWatch();
+  if (b.admin === "importFor" && b.email) return json(await startImport(userKey(String(b.email).toLowerCase()), b.data));
+  if (b.admin === "contextFor" && b.email) {
+    const email = String(b.email).toLowerCase();
+    const who = { email, isOwner: email === env("OWNER_EMAIL").toLowerCase() };
+    const u = userKey(email);
+    const q = { q: String(b.q || "") };
+    const text = await charterContext(q, who, await ops.opsContext(u, who.isOwner));
+    return json({ ok: true, guard: q._guard || "", context: text, lessons: await ops.lessonsFor(u), brief: await ops.briefFor(u) });
+  }
+  if (b.admin === "notesEdit" && b.email) {
+    const u = userKey(String(b.email).toLowerCase());
+    for (const l of b.forget || []) await ops.setJ(`lessons/${u}`, (await ops.lessonsFor(u)).filter((x) => x.lesson !== l));
+    const p = await archive.profileFor(u);
+    if (p && Array.isArray(b.profileReplace)) { for (const [a, c] of b.profileReplace) p.profile = p.profile.split(a).join(c); await ops.setJ(`profile/${u}`, p); }
+    if (b.forget?.length || b.profileReplace?.length) await ops.audit(u, "notes.edited", { forget: b.forget || [], profileEdits: (b.profileReplace || []).length });
+    return json({ ok: true, lessons: await ops.lessonsFor(u), profile: (await archive.profileFor(u))?.profile });
+  }
+  if (b.admin === "importStatus" && b.email) { const u = userKey(String(b.email).toLowerCase()); return json({ status: await ops.getJ(`import-status/${u}`), profile: await archive.profileFor(u), index: await archive.archiveIndex(u) }); }
   if (b.admin === "honestyNow") return json({ ok: true, started: await honestyRound(true) });
   if (b.admin === "honestyNote" && b.text) return json({ ok: true, rec: await addHonestyNote(b.text, b.month) });
   return json({ ok: true, ...out });

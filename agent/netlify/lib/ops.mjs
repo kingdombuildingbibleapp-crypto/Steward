@@ -336,6 +336,8 @@ export const OPS_TOOLS = [
   T("steward_request_purchase", "Ask to buy something. You get a spending token only within their caps and allowed sellers; above their auto-approve amount they approve it in the chat first. Never ask for or type a card number.",
     { merchant: { type: "string" }, merchant_url: { type: "string" }, item: { type: "string" }, amount_cents: { type: "integer", description: "Total including tax and shipping, in cents" }, why: { type: "string" },
       seller_profile: { type: "string", description: "The seller's Stripe network business profile (profile_...) if their checkout takes agent payments" } }, ["merchant", "item", "amount_cents", "why"]),
+  T("steward_archive", "Search or open the person's archive: past chats and projects they brought over from Claude, ChatGPT and other assistants. Use it when they refer to earlier work, a past decision, or 'what we did before'. 'search' with a query returns matches; 'read' with an id returns the digest and the conversation itself (long ones come in parts).",
+    { action: { type: "string", enum: ["search", "read"] }, query: { type: "string" }, id: { type: "string" }, part: { type: "integer" } }, ["action"]),
   T("steward_redeem_token", "Turn an approved spending token into a payment: a Stripe shared payment token for agent-ready sellers, or the pay-it-yourself hand-off for ordinary checkouts.", { token: { type: "string" } }, ["token"]),
 ];
 export const OPS_NAMES = new Set(OPS_TOOLS.map((t) => t.name));
@@ -422,6 +424,16 @@ export async function runOpsTool(ctx, name, input = {}) {
       await setJ(`brief/${u}`, br);
       await audit(u, "brief.updated", { added: input });
       return ok("Brief updated.");
+    }
+    case "steward_archive": {
+      const A = await import("./archive.mjs");
+      if (input.action === "read") {
+        const d = await A.readArchive(u, String(input.id || ""), Number(input.part || 0));
+        if (!d) return no("No archived item with that id. Search first.");
+        return ok(JSON.stringify({ title: d.title, date: d.date, project: d.project, summary: d.summary, decisions: d.decisions, open: d.open, part: d.part, parts: d.parts, conversation: d.text }));
+      }
+      const hits = await A.searchArchive(u, String(input.query || ""), 8);
+      return ok(hits.length ? JSON.stringify(hits) : "Nothing in their archive matches that. Try other words, or ask them.");
     }
     case "steward_learn": return ok((await addLesson(u, input.lesson, "steward")) ? "Learned. It applies in every chat now." : "Already known.");
     case "steward_watch_site": {

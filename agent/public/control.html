@@ -69,6 +69,7 @@ label.sw input { width:22px; height:22px; margin-top:2px; flex:0 0 auto; }
 <main id="app" class="hide"></main>
 <div id="toast"></div>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script>
 const API = "/.netlify/functions/agent-chat";
 const AUTH = "https://steward-connect.netlify.app/.netlify/functions/auth";
@@ -175,7 +176,12 @@ const VIEWS = {
   trail: () => `<div class="card"><div class="row"><h2>Audit trail</h2><span class="pill ${D.verify.ok ? "ok" : "bad"}">${D.verify.ok ? `Intact · ${D.verify.n} entries` : "Broken at " + esc(D.verify.n) + ": " + esc(D.verify.why)}</span></div>
       <p class="muted">Every action, permission change, purchase, sign-in and change is written here. Each entry carries the fingerprint of the one before, so any edit or deletion shows up as broken.</p>
       <div class="trail">${D.audit.map((e) => `<div><b>${esc(e.kind)}</b> <span class="muted">#${e.n} · ${when(e.at)}</span><br>${esc(JSON.stringify(e.detail)).slice(0, 400)}</div>`).join("") || `<div class="muted">Nothing yet.</div>`}</div></div>`,
-  notes: () => { const b = D.brief; return `<div class="card"><h2>Your brief</h2><p class="muted">What Steward keeps in mind about what you want. He updates it from your own words.</p>
+  notes: () => { const b = D.brief, I = D.importing; return `<div class="card"><h2>Bring over your history</h2>
+      <p class="muted">Give Steward your past chats and projects from Claude, ChatGPT or another assistant. He studies every one, learns how you move and think, updates your brief and lessons, and can look any of it up later. Claude: Settings → Privacy → Export data. ChatGPT: Settings → Data controls → Export data. Both email you a download link. Choose the .zip here.</p>
+      <input type="file" id="imp_file" accept=".zip,.json" style="display:none"><button class="act primary" id="imp_btn">Choose the export (.zip or conversations.json)</button>
+      <p class="muted" id="imp_status">${I ? (I.state === "done" ? `Last import: studied ${I.imported} of ${I.total} on ${when(I.at)}.` : I.state === "failed" ? "The last import hit a problem: " + esc(I.error || "") : `Studying… ${I.done || 0} of ${I.total || "?"}`) : ""}${D.archiveCount ? ` Your archive holds ${D.archiveCount} chats and projects.` : ""}</p>
+      ${D.profile?.profile ? `<details><summary>How Steward understands you</summary>${D.profile.profile.split(/\n+/).map((x) => `<p>${esc(x)}</p>`).join("")}${(D.profile.ventures || []).length ? `<h3>Your ventures</h3><ul>${D.profile.ventures.map((v) => `<li><b>${esc(v.name)}</b>: ${esc(v.what)} <span class="muted">${esc(v.status || "")}</span></li>`).join("")}</ul>` : ""}</details>` : ""}</div>
+      <div class="card"><h2>Your brief</h2><p class="muted">What Steward keeps in mind about what you want. He updates it from your own words.</p>
       ${["goals","taste","constraints","tried"].map((k) => `<h3>${k}</h3>${(b[k] || []).length ? `<ul>${b[k].map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : `<p class="muted">Nothing yet.</p>`}`).join("")}</div>
       <div class="card"><h2>Lessons from your corrections</h2><p class="muted">When you correct him, he keeps the rule and follows it in every chat.</p>
       ${D.lessons.length ? `<ul class="ms">${D.lessons.slice().reverse().map((l) => `<li><div class="row"><span>${esc(l.lesson)}</span><button class="act" data-forget="${esc(l.lesson)}">Forget</button></div><div class="muted">${when(l.at)}</div></li>`).join("")}</ul>` : `<p class="muted">None yet.</p>`}</div>
@@ -209,7 +215,32 @@ const BIND = {
     const r = await api({ control: "grants", grants, signedName: $("#g_name").value.trim() });
     toast(r.ok ? "Signed and saved" : r.error || "Couldn't save"); load();
   },
-  notes: () => document.querySelectorAll("[data-forget]").forEach((b) => b.onclick = async () => { await api({ control: "forgetLesson", lesson: b.dataset.forget }); load(); }),
+  notes: () => {
+    document.querySelectorAll("[data-forget]").forEach((b) => b.onclick = async () => { await api({ control: "forgetLesson", lesson: b.dataset.forget }); load(); });
+    $("#imp_btn").onclick = () => $("#imp_file").click();
+    $("#imp_file").onchange = async () => {
+      const f = $("#imp_file").files[0]; if (!f) return;
+      const st = $("#imp_status"); st.textContent = "Reading your export…";
+      try {
+        const data = { conversations: [], projects: [] };
+        if (/\.zip$/i.test(f.name)) {
+          const zip = await JSZip.loadAsync(f);
+          for (const [name, entry] of Object.entries(zip.files)) {
+            const base = name.split("/").pop();
+            if (base === "conversations.json") data.conversations.push(...JSON.parse(await entry.async("string")));
+            if (base === "projects.json") data.projects.push(...JSON.parse(await entry.async("string")));
+          }
+        } else {
+          const j = JSON.parse(await f.text());
+          if (Array.isArray(j) && j[0]?.docs) data.projects = j; else data.conversations = Array.isArray(j) ? j : [];
+        }
+        if (!data.conversations.length && !data.projects.length) { st.textContent = "I couldn't find conversations.json or projects.json in that file."; return; }
+        st.textContent = `Sending ${data.conversations.length} chats and ${data.projects.length} projects…`;
+        const r = await api({ control: "importExport", data });
+        st.textContent = r.ok ? `Got it. Steward is studying ${r.total} chats and projects now. It takes a few minutes; he'll message you when he's done.` : (r.error || "That didn't work.");
+      } catch (e) { st.textContent = "I couldn't read that file: " + e.message; }
+    };
+  },
   health: () => {
     $("#w_add").onclick = async () => { const r = await api({ control: "watch", url: $("#w_url").value.trim() }); toast(r.text || r.error); load(); };
     if ($("#runH")) $("#runH").onclick = async () => { const r = await api({ control: "runHonesty" }); toast(r.ok ? (r.started ? "Started — results in a few minutes" : "Already running") : r.error); };
