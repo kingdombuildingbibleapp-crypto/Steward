@@ -1290,8 +1290,33 @@ export const handler = async (event) => {
     if (!secret || got.length !== secret.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(secret))) return jsonResp({ ok: false, error: "forbidden" }, 403);
     const mw = body.mailWatch, em = String(mw.email || "").toLowerCase();
     if (mw.read) { const t = await runSvcTool("inbox_read", { id: String(mw.read) }, { email: em }); try { return jsonResp({ ok: true, mail: JSON.parse(t) }); } catch { return jsonResp({ ok: false, error: String(t).slice(0, 200) }); } }
+    const cmdw = store();
+    const inboxes = [], errors = [];
     const out = await runSvcTool("inbox_search", { query: String(mw.query || ""), max: Number(mw.max) || 15 }, { email: em });
-    try { const j = JSON.parse(out); return jsonResp({ ok: true, inbox: j.inbox, messages: j.messages || [] }); } catch { return jsonResp({ ok: false, error: String(out).slice(0, 200) }); }
+    let messages = [];
+    try { const j = JSON.parse(out); inboxes.push(j.inbox); messages = (j.messages || []).map((m) => ({ ...m, inbox: j.inbox })); } catch { errors.push({ inbox: "main", error: String(out).slice(0, 200) }); }
+    // Extra inboxes added only for alerts (Connectors → Alert inboxes).
+    const cl = cmdw ? await googleClient(cmdw, em) : null;
+    const watch = cmdw ? (unseal(await cmdw("GET", `gmailw:${em}`).catch(() => null)) || []) : [];
+    for (const w of watch) {
+      try {
+        const tr = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: cl.cid, client_secret: cl.csec, refresh_token: w.refresh_token, grant_type: "refresh_token" }) });
+        const td = await tr.json().catch(() => ({}));
+        if (!tr.ok || !td.access_token) { errors.push({ inbox: w.address, error: "Google connection expired. Reconnect it in Connectors." }); continue; }
+        const G = (url) => fetch(url, { headers: { authorization: `Bearer ${td.access_token}` } }).then(async (r) => ({ ok: r.ok, d: await r.json().catch(() => ({})) }));
+        const GM = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
+        const u = new URL(GM); u.searchParams.set("maxResults", String(Math.min(20, Number(mw.max) || 15))); u.searchParams.set("q", String(mw.query || ""));
+        const r = await G(u.toString()); if (!r.ok) { errors.push({ inbox: w.address, error: "Gmail error" }); continue; }
+        inboxes.push(w.address);
+        for (const m of r.d.messages || []) {
+          const x = await G(`${GM}/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`); if (!x.ok) continue;
+          const h = Object.fromEntries(((x.d.payload && x.d.payload.headers) || []).map((y) => [y.name, y.value]));
+          messages.push({ id: w.address + ":" + m.id, from: h.From || "", subject: h.Subject || "", date: h.Date || "", snippet: x.d.snippet || "", inbox: w.address });
+        }
+      } catch (e) { errors.push({ inbox: w.address, error: String(e).slice(0, 120) }); }
+    }
+    if (!inboxes.length) return jsonResp({ ok: false, error: (errors[0] && errors[0].error) || "No inbox could be read.", errors });
+    return jsonResp({ ok: true, inboxes, messages, errors });
   }
   if (!who && OWNER_KEY) return jsonResp({ reply: `This is a private line. Sign in to talk to Steward.`, auth: false });
   const email = (() => { if (isOwner && !token) return env("OWNER_EMAIL").toLowerCase(); const p = token ? verifyToken(token) : null; return p && p.email ? p.email.toLowerCase() : ""; })();

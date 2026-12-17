@@ -1459,12 +1459,15 @@ async function checkAlertMail(deadline, force = false) {
         await ops.notify(u, "", "⚠️ I can't read your alert emails right now (" + rec.error.replace(/\.$/, "") + "), so I can't see failed deploys, usage limits or billing warnings. Fix: agent-steward.com → Connectors → Gmail → Connect. Once it's back I'll check straight away.");
       }
       await ops.setJ(`alerts/${u}`, rec); report.push({ email: email.replace(/(.).*@/, "$1…@"), error: rec.error }); continue; }
-    rec.error = null; rec.checked = ops.now();
+    rec.error = null; rec.checked = ops.now(); rec.inboxes = r.inboxes || [];
+    const bad = (r.errors || []).filter((e) => /expired/i.test(e.error));
+    const today0 = new Date().toISOString().slice(0, 10);
+    if (bad.length && rec.errorTold !== today0) { rec.errorTold = today0; await ops.notify(u, "", `⚠️ I can't read alert emails in ${bad.map((e) => e.inbox).join(", ")} (the Google connection expired). Fix: agent-steward.com → Connectors → Alert inboxes → Reconnect.`); }
     const fresh = (r.messages || []).filter((m) => !rec.seen.includes(m.id));
     rec.seen = [...rec.seen, ...fresh.map((m) => m.id)].slice(-400);
     let found = [];
     if (fresh.length) {
-      const list = fresh.map((m, i) => `${i + 1}. From: ${m.from}\nSubject: ${m.subject}\nDate: ${m.date}\n${m.snippet}`).join("\n\n");
+      const list = fresh.map((m, i) => `${i + 1}. Inbox: ${m.inbox || ""}\nFrom: ${m.from}\nSubject: ${m.subject}\nDate: ${m.date}\n${m.snippet}`).join("\n\n");
       try {
         const res = await client.messages.create({ model: "claude-haiku-5-5", max_tokens: 1500,
           system: "You sort a person's service emails. Keep ONLY real problems or warnings they must know about: failed or errored deployments/builds, usage or quota limits reached or near, suspended/paused accounts or sites, failed or declined payments, expiring domains/cards/certificates, app review rejections, security alerts, outages. Drop marketing, newsletters, receipts that are fine, successful deploys, and routine notices. Reply with JSON only: {\"alerts\":[{\"n\":<number>,\"service\":\"Vercel\",\"what\":\"one plain sentence: what happened, which project/site, and the number if there is one (e.g. 3 preview deploys of kbsb-deploy failed on branch x; usage at 90% of the free limit)\",\"urgent\":true|false}]}",
