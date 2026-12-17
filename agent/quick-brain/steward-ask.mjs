@@ -570,12 +570,101 @@ function modelBody(model, sys, messages, maxTokens = 600, opts = {}) {
   if (opts.think && !/haiku/i.test(model)) body.thinking = { type: "adaptive" };
   return body;
 }
+// ---------- Live status for the website chat ----------
+// The page sends a random id with each message. While he works, his current step is saved under it
+// ("Thinking", "Searching the web: …", "Checking your calendar") and the page checks it every second.
+const LIVE_WORDS = { web_search: "Searching the web", web_fetch: "Reading a web page", code_execution: "Running code", bash_code_execution: "Running code", text_editor_code_execution: "Editing a file",
+  get_weather: "Checking the weather", queue_task: "Handing it to the team", study_book: "Opening the book", update_plan: "Planning",
+  calendar_list: "Checking your calendar", calendar_create: "Adding it to your calendar", calendar_change: "Updating your calendar",
+  inbox_search: "Searching your inbox", inbox_read: "Reading the email", email_send: "Sending the email",
+  send_text: "Sending the text", place_call: "Placing the call", call_status: "Checking the call" };
+const liveWord = (n) => LIVE_WORDS[n] || String(n || "Working").replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+const liveDetail = (i) => { i = i || {}; const v = i.query || i.q || i.place || i.location || i.city || i.to || i.subject || i.title || i.summary || i.url || ""; const t = String(v).replace(/\s+/g, " ").trim(); return t.length > 90 ? t.slice(0, 89) + "…" : t; };
+function liveTracker(id, who) {
+  const cmd = store(); if (!cmd || !id) return null;
+  const st = { who, t0: Date.now(), steps: [] };
+  let chain = Promise.resolve(), queued = false, stopped = false;
+  const save = () => { if (queued || stopped) return; queued = true; chain = chain.then(() => { queued = false; if (stopped) return; return cmd("SET", `live:${id}`, JSON.stringify(st), "EX", 1800); }).catch(() => {}); };
+  const now = () => Date.now() - st.t0;
+  const close = (x, ok = true) => { x.state = ok ? "ok" : "err"; x.ms = now() - x.at; if (x.s === "Thinking") x.s = "Thought"; };
+  return {
+    async load() { try { const r = await cmd("GET", `live:${id}`); const o = r && JSON.parse(r); if (o && o.who === who && Array.isArray(o.steps)) { st.t0 = o.t0 || st.t0; st.steps = o.steps.slice(-40); st.steps.forEach((x) => { if (x.state === "run") close(x); }); } } catch {} },
+    running() { return st.steps.some((x) => x.state === "run"); },
+    step(s, d = "") {
+      // The same kind of step again right after the last one: carry on that line instead of adding another.
+      const last = st.steps[st.steps.length - 1], norm = (t) => (t === "Thought" ? "Thinking" : t);
+      if (last && last.state !== "run" && norm(last.s) === norm(s) && now() - (last.at + (last.ms || 0)) < 1500) { last.state = "run"; last.s = s; delete last.ms; if (d) last.d = d; save(); return last; }
+      const x = { s, d, state: "run", at: now() }; st.steps.push(x); if (st.steps.length > 40) st.steps.splice(0, st.steps.length - 40); save(); return x; },
+    detail(x, d) { if (x && d) { x.d = d; save(); } },
+    end(x, ok = true) { if (x && x.state === "run") { close(x, ok); save(); } },
+    endAll() { let n = 0; for (const x of st.steps) if (x.state === "run") { close(x); n++; } if (n) save(); },
+    stop() { stopped = true; },
+  };
+}
+// Watches a streamed model reply and names each step as it starts.
+// Outside the code sandbox, code only runs as part of web search (it filters the results), so it reads as searching.
+const codeQuery = (code) => { const m = String(code || "").match(/(?:web_search|query)\s*[(=:]\s*(?:query\s*=\s*)?["'`]([^"'`]{2,120})["'`]/); return m ? m[1] : ""; };
+function liveObserver(T, searchOnly) {
+  let srv = null;
+  const isCode = (n) => /code_execution$/.test(String(n || ""));
+  return (phase, b) => {
+    if (phase === "start") {
+      if (b.type === "server_tool_use") { T.endAll(); srv = T.step(searchOnly && isCode(b.name) ? "Searching the web" : liveWord(b.name)); }
+      else if (/_tool_result$/.test(b.type)) { T.end(srv); srv = null; }
+      else if (b.type === "text") { if (!T.running()) T.step("Writing"); }
+      else if ((b.type === "thinking" || b.type === "redacted_thinking") && !T.running()) T.step("Thinking");
+    } else if (phase === "stop" && b.type === "server_tool_use" && srv) T.detail(srv, isCode(b.name) ? (searchOnly ? codeQuery((b.input || {}).code || (b.input || {}).command) : "") : liveDetail(b.input));
+  };
+}
+// Reads a streamed Messages API reply and rebuilds the same message a normal call returns.
+async function sseMessage(r, on) {
+  const reader = r.body.getReader(), dec = new TextDecoder(); let buf = "", msg = null; const parts = {};
+  const handle = (ev) => {
+    if (ev.type === "message_start") msg = { ...ev.message, content: [] };
+    else if (ev.type === "content_block_start") { const b = { ...ev.content_block }; msg.content[ev.index] = b; if (b.type === "tool_use" || b.type === "server_tool_use") parts[ev.index] = ""; if (on) try { on("start", b); } catch {} }
+    else if (ev.type === "content_block_delta") { const b = msg.content[ev.index], d = ev.delta || {}; if (!b) return;
+      if (d.type === "text_delta") b.text = (b.text || "") + d.text;
+      else if (d.type === "input_json_delta") parts[ev.index] = (parts[ev.index] || "") + (d.partial_json || "");
+      else if (d.type === "thinking_delta") b.thinking = (b.thinking || "") + d.thinking;
+      else if (d.type === "signature_delta") b.signature = (b.signature || "") + d.signature;
+      else if (d.type === "citations_delta") { if (!Array.isArray(b.citations)) b.citations = []; b.citations.push(d.citation); } }
+    else if (ev.type === "content_block_stop") { const b = msg.content[ev.index]; if (!b) return;
+      if (ev.index in parts) { try { b.input = parts[ev.index] ? JSON.parse(parts[ev.index]) : {}; } catch { b.input = {}; } delete parts[ev.index]; }
+      if (b.type === "text" && !(Array.isArray(b.citations) && b.citations.length)) delete b.citations;
+      if (on) try { on("stop", b); } catch {} }
+    else if (ev.type === "message_delta") { Object.assign(msg, ev.delta || {}); msg.usage = { ...(msg.usage || {}), ...(ev.usage || {}) }; }
+    else if (ev.type === "error") throw new Error((ev.error && ev.error.message) || "stream error");
+  };
+  for (;;) {
+    const { value, done } = await reader.read(); if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i; while ((i = buf.indexOf("\n\n")) >= 0) { const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+      const line = chunk.split("\n").find((l) => l.startsWith("data:")); if (!line) continue; let ev; try { ev = JSON.parse(line.slice(5)); } catch { continue; } handle(ev); }
+  }
+  if (!msg || !msg.stop_reason) throw new Error("stream ended early");
+  msg.content = msg.content.filter(Boolean);
+  return msg;
+}
 async function callModel(key, model, sys, messages, maxTokens = 600, opts = {}) {
   const body = modelBody(model, sys, messages, maxTokens, opts);
-  const go = () => fetch(API, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" }, body: JSON.stringify(body) });
-  let r = await go(); let text = await r.text(); let data; try { data = JSON.parse(text); } catch { data = {}; }
-  if (!r.ok && body.thinking && /thinking/i.test(text)) { delete body.thinking; r = await go(); text = await r.text(); try { data = JSON.parse(text); } catch { data = {}; } }
-  if (!r.ok && body.output_config && /output_config|effort/i.test(text)) { delete body.output_config; r = await go(); text = await r.text(); try { data = JSON.parse(text); } catch { data = {}; } }
+  const headers = { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" };
+  const go = async () => {
+    // With the live view on, stream the reply so each step shows the moment it starts. Same message either way.
+    if (opts.live) {
+      try {
+        const r = await fetch(API, { method: "POST", headers, body: JSON.stringify({ ...body, stream: true }) });
+        if (!r.ok) { const text = await r.text(); let data; try { data = JSON.parse(text); } catch { data = {}; } return { r, text, data }; }
+        const data = await sseMessage(r, liveObserver(opts.live, !opts.sandbox));
+        return { r: { ok: true, status: 200 }, text: "", data };
+      } catch { /* the live view is extra: fall back to a normal call */ }
+    }
+    const r = await fetch(API, { method: "POST", headers, body: JSON.stringify(body) });
+    const text = await r.text(); let data; try { data = JSON.parse(text); } catch { data = {}; }
+    return { r, text, data };
+  };
+  let { r, text, data } = await go();
+  if (!r.ok && body.thinking && /thinking/i.test(text)) { delete body.thinking; ({ r, text, data } = await go()); }
+  if (!r.ok && body.output_config && /output_config|effort/i.test(text)) { delete body.output_config; ({ r, text, data } = await go()); }
   if (data && data.usage) meterUse(model, data.usage, opts.purpose || (opts.sandbox ? "sandbox" : opts.plan ? "job" : "chat"), opts.email);
   if (data && data.usage) { const c = store(); if (c) c("SET", "steward:lastusage", JSON.stringify({ model, at: Date.now(), ...data.usage }), "EX", 86400).catch(() => {}); }
   return { ok: r.ok, status: r.status, data };
@@ -1055,7 +1144,9 @@ async function ask(q, history, ownerName, name, persona, tier, debug, channel, e
       let working = baseMessages.slice(), retried = false;
       // Server tools (web search) may return stop_reason "pause_turn"; continue the turn until done.
       for (let turn = 0; turn < 8; turn++) {
-        const { ok, status, data } = await callModel(key, model, (sysOverride || sys) + (extra.jobId ? PLAN_LINE : ""), working, maxTokens, callOpts);
+        const LV = extra.live; if (LV && !LV.running()) LV.step("Thinking");
+        const { ok, status, data } = await callModel(key, model, (sysOverride || sys) + (extra.jobId ? PLAN_LINE : ""), working, maxTokens, LV ? { ...(callOpts || {}), live: LV } : callOpts);
+        if (LV) LV.endAll();
         if (!ok) { lastErr = (data && data.error && data.error.message) || ""; if (/credit balance/i.test(lastErr)) return "My brain is out of credits right now. Top up the Anthropic account (console.anthropic.com → Plans & Billing) and I'll be straight back."; if (status === 400 && /pdf|page|document/i.test(lastErr) && (extra.attachments || []).some((x) => x && x.type === "document")) return "That PDF is too long for me to read inside one message — I can take about 100 pages at a time. Attach it again and say \"study this book\": I'll study the whole thing, keep my notes in my library, and then we can talk about any part of it."; if (status === 404 || status === 400) break; return "Had trouble answering just now."; }
         if (data.stop_reason === "pause_turn" && Array.isArray(data.content)) {
           working = working.concat([{ role: "assistant", content: data.content }]);
@@ -1065,7 +1156,12 @@ async function ask(q, history, ownerName, name, persona, tier, debug, channel, e
         if (data.stop_reason === "tool_use" && Array.isArray(data.content)) {
           working = working.concat([{ role: "assistant", content: data.content }]);
           const results = [];
-          for (const block of data.content) { const r = await runClientTool(key, block, extra, ownerName); if (r) results.push(r); }
+          for (const block of data.content) {
+            const lv = LV && block.type === "tool_use" ? LV.step(liveWord(block.name), liveDetail(block.input)) : null;
+            const r = await runClientTool(key, block, extra, ownerName);
+            if (lv) LV.end(lv, !(r && /^That didn't work/.test(String(r.content || ""))));
+            if (r) results.push(r);
+          }
           if (results.length) { working = working.concat([{ role: "user", content: results }]); continue; }
         }
         let out = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join(" ").trim();
@@ -1525,6 +1621,14 @@ export const handler = async (event) => {
     if (!r) return jsonResp({ done: true, reply: "I lost track of that one — ask me again and I'll redo it." });
     const j = JSON.parse(r); return jsonResp({ done: !!j.done, reply: j.reply || "", started: j.started, plan: j.plan || [], title: j.title || "" });
   }
+  // The website's live status line: what he's doing right now on one of this person's messages.
+  if (body.liveGet) {
+    const id = String(body.liveGet).replace(/[^a-z0-9]/gi, "").slice(0, 48);
+    const r = id && cmd ? await cmd("GET", `live:${id}`).catch(() => null) : null;
+    let o = null; try { o = r && JSON.parse(r); } catch {}
+    if (!o || o.who !== (email || "-")) return jsonResp({ ok: true, steps: [] });
+    return jsonResp({ ok: true, steps: o.steps || [], ms: Date.now() - (o.t0 || Date.now()) });
+  }
   // Natural studio voice for the web app (only when ELEVENLABS_API_KEY is set in Netlify)
   // Make a new voice from the person's own recording (ElevenLabs instant voice cloning, on THEIR ElevenLabs account)
   if (body.voiceClone || body.voiceDelete) {
@@ -1577,6 +1681,8 @@ export const handler = async (event) => {
   let svc = { google: false, phone: false, address: "", number: "" };
   if (email) { try { const c0 = store(); if (c0) { const gc = await googleClient(c0, email); const gt = gc ? unseal(await c0("GET", `gmail:${email}`).catch(() => null)) : null; const tw = await twilioCreds(c0, email); const gw = gc ? (unseal(await c0("GET", `gmailw:${email}`).catch(() => null)) || []) : []; svc = { google: !!(gt && gt.refresh_token), phone: !!tw, address: (gt && gt.address) || "", more: gw.map((w) => w.address).filter(Boolean), number: tw ? tw.number : "" }; } } catch {} }
   const extra = { svc, tz, stewardName: name || "Steward", attachments, lang, projects: isOwner, rules, context, email, isOwner, topBrain: /^(pro|business|premier|care|plus)$/.test(userPlan), userPlan: userPlan || "trial", meter: {}, codeMode: !!body.code };
+  { const liveId = String(body.live || "").replace(/[^a-z0-9]/gi, "").slice(0, 48);
+    if (liveId.length >= 16 && !body.streamPrep && !body.streamTool && !body.streamUsage) { extra.live = liveTracker(liveId, email || "-"); if (extra.live && IS_WORKER) await extra.live.load(); } }
   // Streaming brain (steward-agent's chat-stream): it runs the model call itself and streams the words to the app;
   // this side prepares the request, runs his client tools, and records usage. Only steward-agent may call these.
   if (body.streamPrep || body.streamTool || body.streamUsage) {
@@ -1637,6 +1743,7 @@ export const handler = async (event) => {
   const slow = new Promise((res) => setTimeout(() => res(null), 19000));
   const first = await Promise.race([quick, slow]);
   if (first) return jsonResp(first);
+  if (extra.live) extra.live.stop(); // the background worker carries on the live view from here
   if (cmd && !IS_WORKER) {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     try {
