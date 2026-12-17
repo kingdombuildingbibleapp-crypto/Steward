@@ -30,15 +30,33 @@ async function googleAccess(cmd, email) {
   return { access: d.access_token, address: tok.address || "" };
 }
 
+// Every Gmail this person connected: the main one plus any added under Connectors → More inboxes.
+async function googleAccessAll(cmd, email) {
+  const out = [];
+  const main = await googleAccess(cmd, email);
+  out.push(main.error ? { address: "", main: true, error: main.error } : { ...main, main: true });
+  const cl = await googleClient(cmd, email);
+  const watch = unseal(await cmd("GET", `gmailw:${String(email).toLowerCase()}`).catch(() => null)) || [];
+  for (const w of watch) {
+    if (!cl) break;
+    try {
+      const r = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: cl.cid, client_secret: cl.csec, refresh_token: w.refresh_token, grant_type: "refresh_token" }) });
+      const d = await r.json().catch(() => ({}));
+      out.push(r.ok && d.access_token ? { access: d.access_token, address: w.address } : { address: w.address, error: `The connection to ${w.address} expired. Reconnect it in Connectors.` });
+    } catch { out.push({ address: w.address, error: `Couldn't reach ${w.address}.` }); }
+  }
+  return out;
+}
+
 // ---- Google + phone tools: each runs on the CUSTOMER'S OWN connected accounts ----
 const CONFIRM_DESC = "Set confirmed:true ONLY after you showed the person exactly what will be sent/said and to whom, and they said yes in this conversation.";
 const GOOGLE_TOOLS = [
   { name: "calendar_list", description: "List events on the person's own Google Calendar between two times (ISO 8601). Use for 'what's on my calendar', checking availability, finding an event to change.", input_schema: { type: "object", properties: { from: { type: "string", description: "Start, ISO 8601 with offset. Default: now." }, to: { type: "string", description: "End, ISO 8601 with offset. Default: 7 days from start." }, query: { type: "string", description: "Optional text to match." } } } },
   { name: "calendar_create", description: "Create an event on the person's own Google Calendar. If attendees are given, Google emails them invitations, so confirm first. " + CONFIRM_DESC, input_schema: { type: "object", properties: { title: { type: "string" }, start: { type: "string", description: "ISO 8601 date-time (or YYYY-MM-DD for all-day)." }, end: { type: "string", description: "ISO 8601 date-time (or YYYY-MM-DD, exclusive, for all-day)." }, location: { type: "string" }, description: { type: "string" }, attendees: { type: "array", items: { type: "string" }, description: "Email addresses to invite." }, confirmed: { type: "boolean" } }, required: ["title", "start", "end"] } },
   { name: "calendar_change", description: "Move, rename or cancel an event on the person's own Google Calendar (get event_id from calendar_list). Confirm before cancelling or changing an event with other attendees. " + CONFIRM_DESC, input_schema: { type: "object", properties: { event_id: { type: "string" }, action: { type: "string", enum: ["update", "delete"] }, title: { type: "string" }, start: { type: "string" }, end: { type: "string" }, location: { type: "string" }, description: { type: "string" }, confirmed: { type: "boolean" } }, required: ["event_id", "action"] } },
-  { name: "inbox_search", description: "Search the person's own Gmail (Gmail search syntax, e.g. 'is:unread newer_than:2d', 'from:bank'). Returns sender, subject, date, snippet and id.", input_schema: { type: "object", properties: { query: { type: "string" }, max: { type: "number", description: "1-20, default 10" } } } },
+  { name: "inbox_search", description: "Search the person's own Gmail (Gmail search syntax, e.g. 'is:unread newer_than:2d', 'from:bank'). Searches EVERY inbox they connected unless 'account' names one. Returns inbox, sender, subject, date, snippet and id.", input_schema: { type: "object", properties: { query: { type: "string" }, max: { type: "number", description: "1-20 per inbox, default 10" }, account: { type: "string", description: "Optional: one connected email address to search instead of all." } } } },
   { name: "inbox_read", description: "Read one email in full from the person's own Gmail by id (from inbox_search).", input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
-  { name: "email_send", description: "Send an email from the person's own Gmail. Show the draft (to, subject, body) first. " + CONFIRM_DESC, input_schema: { type: "object", properties: { to: { type: "string" }, subject: { type: "string" }, body: { type: "string" }, reply_to_id: { type: "string", description: "Gmail message id to reply to (keeps the thread)." }, confirmed: { type: "boolean" } }, required: ["to", "subject", "body"] } },
+  { name: "email_send", description: "Send an email from the person's own Gmail. Show the draft (to, subject, body, and which address it comes from if they have more than one) first. When replying, it goes from the inbox the email arrived in. " + CONFIRM_DESC, input_schema: { type: "object", properties: { from: { type: "string", description: "Which connected address to send from. Default: their main one (or, for a reply, the inbox the email is in)." }, to: { type: "string" }, subject: { type: "string" }, body: { type: "string" }, reply_to_id: { type: "string", description: "Gmail message id to reply to (keeps the thread)." }, confirmed: { type: "boolean" } }, required: ["to", "subject", "body"] } },
 ];
 const PHONE_TOOLS = [
   { name: "send_text", description: "Send a text message from the person's own Twilio number. Show the text and recipient first. " + CONFIRM_DESC, input_schema: { type: "object", properties: { to: { type: "string", description: "Phone number, e.g. +18035551234" }, body: { type: "string" }, confirmed: { type: "boolean" } }, required: ["to", "body"] } },
@@ -62,7 +80,35 @@ async function runSvcTool(name, inp, extra) {
   const email = extra.email, tz = extra.tz || "";
   const needOk = (what) => `NOT DONE YET: first show the person exactly ${what}, ask "Shall I go ahead?", and only call again with confirmed:true after they say yes.`;
   if (GOOGLE_TOOLS.some((t) => t.name === name)) {
-    const ga = await googleAccess(cmd, email); if (ga.error) return ga.error;
+    // Mail can come from any connected inbox. Ids from an added inbox look like "address:id".
+    let ga;
+    if (/^(inbox_search|inbox_read|email_send)$/.test(name)) {
+      const all = await googleAccessAll(cmd, email);
+      const live = all.filter((a) => !a.error);
+      const pick = (addr) => live.find((a) => a.address.toLowerCase() === String(addr || "").toLowerCase().trim());
+      const split = (id) => { const m = String(id || "").match(/^([^:\s]+@[^:\s]+):(.+)$/); return m ? { addr: m[1], id: m[2] } : { addr: "", id: String(id || "") }; };
+      if (name === "inbox_search") {
+        const targets = inp.account ? [pick(inp.account)].filter(Boolean) : live;
+        if (!targets.length) return inp.account ? `${inp.account} isn't a connected inbox. Connected: ${live.map((a) => a.address).join(", ") || "none"}.` : (all[0].error || "No inbox connected.");
+        const GMs = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
+        const out = [];
+        for (const a of targets) {
+          const Gx = (url) => fetch(url, { headers: { authorization: `Bearer ${a.access}` } }).then(async (r) => ({ ok: r.ok, status: r.status, d: await r.json().catch(() => ({})) }));
+          const u = new URL(GMs); u.searchParams.set("maxResults", String(Math.min(20, Math.max(1, Number(inp.max) || 10)))); if (inp.query) u.searchParams.set("q", inp.query);
+          const r = await Gx(u.toString()); if (!r.ok) continue;
+          for (const m of r.d.messages || []) { const x = await Gx(`${GMs}/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`); if (!x.ok) continue; const h = Object.fromEntries(((x.d.payload && x.d.payload.headers) || []).map((y) => [y.name, y.value])); out.push({ inbox: a.address, id: a.main ? m.id : `${a.address}:${m.id}`, from: h.From || "", subject: h.Subject || "", date: h.Date || "", unread: (x.d.labelIds || []).includes("UNREAD"), snippet: x.d.snippet || "" }); }
+        }
+        const down = all.filter((a) => a.error).map((a) => a.error);
+        return JSON.stringify({ inboxes: targets.map((a) => a.address), messages: out, ...(down.length ? { not_reachable: down } : {}) });
+      }
+      const ref = split(name === "inbox_read" ? inp.id : inp.reply_to_id);
+      ga = ref.addr ? pick(ref.addr) : (name === "email_send" && inp.from ? pick(inp.from) : live.find((a) => a.main));
+      if (!ga) return name === "email_send" && inp.from ? `${inp.from} isn't a connected inbox. Connected: ${live.map((a) => a.address).join(", ") || "none"}.` : ((all.find((a) => a.error) || {}).error || "That inbox isn't connected.");
+      if (name === "inbox_read") inp = { ...inp, id: ref.id };
+      else if (ref.addr) inp = { ...inp, reply_to_id: ref.id };
+    } else {
+      ga = await googleAccess(cmd, email); if (ga.error) return ga.error;
+    }
     const G = (url, opt = {}) => fetch(url, { ...opt, headers: { authorization: `Bearer ${ga.access}`, "content-type": "application/json", ...(opt.headers || {}) } }).then(async (r) => ({ ok: r.ok, status: r.status, d: r.status === 204 ? {} : await r.json().catch(() => ({})) }));
     const CAL = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
     if (name === "calendar_list") {
@@ -1056,7 +1102,7 @@ async function prepAsk(q, history, ownerName, name, persona, tier, channel, extr
   sys += CACHE_SPLIT;
   { const zone = extra.tz || "America/New_York"; const f = (z) => new Date().toLocaleString("en-US", { timeZone: z, weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
     sys += `\n\nRIGHT NOW (answer time/date questions from this, no search needed): their time ${new Date().toLocaleString("en-US", { timeZone: zone, dateStyle: "full", timeStyle: "short" })} (${zone}). New York ${f("America/New_York")}, Chicago ${f("America/Chicago")}, Denver ${f("America/Denver")}, Los Angeles ${f("America/Los_Angeles")}, London ${f("Europe/London")}, Paris ${f("Europe/Paris")}, Dubai ${f("Asia/Dubai")}, Tokyo ${f("Asia/Tokyo")}, Sydney ${f("Australia/Sydney")}. For other places, work it out from UTC ${new Date().toISOString().slice(11, 16)}.`; }
-  if (extra.svc && (extra.svc.google || extra.svc.phone)) sys += `\n\nCONNECTED ACCOUNTS (theirs, live now — use the tools instead of asking them to look things up):${extra.svc.google ? ` Google Calendar and Gmail for ${extra.svc.address} (calendar_list, calendar_create, calendar_change, inbox_search, inbox_read, email_send).` : ""}${extra.svc.phone ? ` Their phone line ${extra.svc.number} (send_text, place_call, call_status).` : ""} Their time zone: ${extra.tz || "unknown — ask if it matters"}. Today is ${new Date().toLocaleString("en-US", { timeZone: extra.tz || "America/New_York", dateStyle: "full", timeStyle: "short" })}. Before anything that reaches another person (email, text, call, invitation, cancelling a shared event), show exactly what will go out and get a yes, then call the tool with confirmed:true. Reading the calendar or inbox needs no permission.`;
+  if (extra.svc && (extra.svc.google || extra.svc.phone)) sys += `\n\nCONNECTED ACCOUNTS (theirs, live now — use the tools instead of asking them to look things up):${extra.svc.google ? ` Google Calendar and Gmail for ${extra.svc.address}${extra.svc.more && extra.svc.more.length ? `, plus these other inboxes they added (inbox_search searches all of them; email_send takes from:): ${extra.svc.more.join(", ")}` : ""} (calendar_list, calendar_create, calendar_change, inbox_search, inbox_read, email_send).` : ""}${extra.svc.phone ? ` Their phone line ${extra.svc.number} (send_text, place_call, call_status).` : ""} Their time zone: ${extra.tz || "unknown — ask if it matters"}. Today is ${new Date().toLocaleString("en-US", { timeZone: extra.tz || "America/New_York", dateStyle: "full", timeStyle: "short" })}. Before anything that reaches another person (email, text, call, invitation, cancelling a shared event), show exactly what will go out and get a yes, then call the tool with confirmed:true. Reading the calendar or inbox needs no permission.`;
   if (extra.svc && (!extra.svc.google || !extra.svc.phone) && extra.email) sys += `\n\nNOT CONNECTED YET:${!extra.svc.google ? " Their Google (Gmail + Calendar)." : ""}${!extra.svc.phone ? " Their phone line (calls + texts)." : ""} If they ask for something that needs it, do everything you can without it, then tell them in one sentence: open Connectors (left menu) → ${!extra.svc.google ? "Gmail → Set up (their own private Google app, about 10 minutes)" : ""}${!extra.svc.google && !extra.svc.phone ? ", or " : ""}${!extra.svc.phone ? "Phone line → Set up (their own Twilio number)" : ""}; the steps are right there. Never say "green-light" or imply you can connect it yourself.`;
   sys += lessonsBlock(await getLessons());
   try { sys += libraryBlock(await getLibrary(extra.isOwner ? "" : (extra.email || "-")), q); } catch {}
@@ -1512,7 +1558,7 @@ export const handler = async (event) => {
   if (!q && !attachments.length) return jsonResp({ reply: "I didn't catch that. Say it again?" });
   // This person's OWN connected services (never anyone else's).
   let svc = { google: false, phone: false, address: "", number: "" };
-  if (email) { try { const c0 = store(); if (c0) { const gc = await googleClient(c0, email); const gt = gc ? unseal(await c0("GET", `gmail:${email}`).catch(() => null)) : null; const tw = await twilioCreds(c0, email); svc = { google: !!(gt && gt.refresh_token), phone: !!tw, address: (gt && gt.address) || "", number: tw ? tw.number : "" }; } } catch {} }
+  if (email) { try { const c0 = store(); if (c0) { const gc = await googleClient(c0, email); const gt = gc ? unseal(await c0("GET", `gmail:${email}`).catch(() => null)) : null; const tw = await twilioCreds(c0, email); const gw = gc ? (unseal(await c0("GET", `gmailw:${email}`).catch(() => null)) || []) : []; svc = { google: !!(gt && gt.refresh_token), phone: !!tw, address: (gt && gt.address) || "", more: gw.map((w) => w.address).filter(Boolean), number: tw ? tw.number : "" }; } } catch {} }
   const extra = { svc, tz, stewardName: name || "Steward", attachments, lang, projects: isOwner, rules, context, email, isOwner, topBrain: /^(pro|business|premier|care|plus)$/.test(userPlan), userPlan: userPlan || "trial", meter: {}, codeMode: !!body.code };
   // Streaming brain (steward-agent's chat-stream): it runs the model call itself and streams the words to the app;
   // this side prepares the request, runs his client tools, and records usage. Only steward-agent may call these.

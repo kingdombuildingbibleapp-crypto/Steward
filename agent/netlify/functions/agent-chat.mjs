@@ -1462,7 +1462,7 @@ async function checkAlertMail(deadline, force = false) {
     rec.error = null; rec.checked = ops.now(); rec.inboxes = r.inboxes || [];
     const bad = (r.errors || []).filter((e) => /expired/i.test(e.error));
     const today0 = new Date().toISOString().slice(0, 10);
-    if (bad.length && rec.errorTold !== today0) { rec.errorTold = today0; await ops.notify(u, "", `⚠️ I can't read alert emails in ${bad.map((e) => e.inbox).join(", ")} (the Google connection expired). Fix: agent-steward.com → Connectors → Alert inboxes → Reconnect.`); }
+    if (bad.length && rec.errorTold !== today0) { rec.errorTold = today0; await ops.notify(u, "", `⚠️ I can't read alert emails in ${bad.map((e) => e.inbox).join(", ")} (the Google connection expired). Fix: agent-steward.com → Connectors → More inboxes → Reconnect.`); }
     const fresh = (r.messages || []).filter((m) => !rec.seen.includes(m.id));
     rec.seen = [...rec.seen, ...fresh.map((m) => m.id)].slice(-400);
     let found = [];
