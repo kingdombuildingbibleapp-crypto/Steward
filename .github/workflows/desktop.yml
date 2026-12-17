@@ -1,0 +1,53 @@
+name: Steward desktop
+on:
+  push:
+    branches: [claude/all-in-one]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            cmd: dist:mac
+          - os: windows-latest
+            cmd: dist:win
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci || npm install
+      - run: npm run check
+      - run: npm run ${{ matrix.cmd }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steward-${{ matrix.os }}
+          path: |
+            desktop/dist/*.dmg
+            desktop/dist/*.exe
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Publish the download page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=desktop-v1.0.0
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Steward for desktop 1.0.0" --notes "Steward on your Mac or Windows PC. Mac: open the .dmg, drag Steward to Applications, then right-click Steward and choose Open the first time. Windows: run the setup .exe (if SmartScreen warns, click More info, then Run anyway)."
+          gh release upload "$TAG" out/*/* -R "$GITHUB_REPOSITORY" --clobber

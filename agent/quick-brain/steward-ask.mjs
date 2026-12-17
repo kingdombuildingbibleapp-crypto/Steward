@@ -1548,6 +1548,23 @@ export const handler = async (event) => {
     const sample = await synth(`Hello, I'm ${String(vc.steward || "Steward")}. This is my new voice. How does it sound?`, d.voice_id, xk);
     return jsonResp({ ok: true, voiceId: d.voice_id, name: nm, sample: sample ? sample.toString("base64") : "" });
   }
+  // Listening for apps that can't use the browser's speech recognition (the desktop app): the person's own ElevenLabs, speech-to-text.
+  if (typeof body.stt === "string" && body.stt) {
+    const xkey = await elevenKey(email, isOwner);
+    if (!xkey) return jsonResp({ stt: false, error: "no-voice-account" });
+    try {
+      const buf = Buffer.from(body.stt, "base64");
+      if (buf.length > 9000000) return jsonResp({ stt: false, error: "too-long" });
+      const fd = new FormData();
+      fd.append("model_id", "scribe_v1");
+      if (lang) fd.append("language_code", String(lang).slice(0, 2));
+      fd.append("file", new Blob([buf], { type: String(body.sttType || "audio/wav") }), "speech.wav");
+      const r = await fetch("https://api.elevenlabs.io/v1/speech-to-text", { method: "POST", headers: { "xi-api-key": xkey }, body: fd });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) return jsonResp({ stt: false, error: "provider", ...(isOwner ? { why: String((d.detail && (d.detail.message || d.detail)) || r.status).slice(0, 200) } : {}) });
+      return jsonResp({ stt: true, text: String(d.text || "").trim() });
+    } catch (e) { return jsonResp({ stt: false, error: "failed" }); }
+  }
   if (tts !== null) {
     const xkey = await elevenKey(email, isOwner);
     if (!xkey) return jsonResp({ tts: false });

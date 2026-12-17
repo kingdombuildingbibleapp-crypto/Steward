@@ -1,0 +1,71 @@
+{
+  "name": "steward-desktop",
+  "productName": "Steward",
+  "version": "1.0.0",
+  "description": "Steward, your AI chief of staff, on your desktop.",
+  "author": "CoraMar Holdings, Inc.",
+  "homepage": "https://agent-steward.com",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "check": "node --check main.js && node --check preload.js && node scripts/check-html.js",
+    "dist:mac": "electron-builder --mac --x64 --arm64 --publish never",
+    "dist:win": "electron-builder --win --x64 --publish never",
+    "dist:linux": "electron-builder --linux AppImage --x64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "37.10.3",
+    "electron-builder": "25.1.8"
+  },
+  "build": {
+    "appId": "com.agentsteward.desktop",
+    "productName": "Steward",
+    "copyright": "© 2026 CoraMar Holdings, Inc.",
+    "files": [
+      "main.js",
+      "preload.js",
+      "talk.html",
+      "build/tray.png",
+      "build/tray@2x.png",
+      "build/icon.png"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.png",
+      "target": [
+        "dmg"
+      ],
+      "minimumSystemVersion": "11.0",
+      "identity": "-",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Steward listens when you press Talk, so you can speak to him instead of typing."
+      }
+    },
+    "dmg": {
+      "artifactName": "Steward-${version}-mac-${arch}.dmg"
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "artifactName": "Steward-${version}-windows-setup.exe",
+      "oneClick": true,
+      "perMachine": false
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "Office",
+      "artifactName": "Steward-${version}-linux.AppImage"
+    },
+    "publish": null
+  },
+  "repository": "https://github.com/kingdombuildingbibleapp-crypto/Steward"
+}

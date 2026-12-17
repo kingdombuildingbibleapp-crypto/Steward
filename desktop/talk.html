@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self' blob: data:; img-src 'self' data:">
+<title>Talk to Steward</title>
+<style>
+  :root { --bg:#0f1720; --card:#16202b; --line:#243241; --ink:#e8eef5; --dim:#8a9aab; --accent:#3b82f6; --ok:#22c55e; --err:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; align-items:center; gap:8px; padding:10px 14px; border-bottom:1px solid var(--line); }
+  header b { flex:1; }
+  header button { background:none; border:0; color:var(--dim); cursor:pointer; font-size:13px; }
+  #log { flex:1; overflow:auto; padding:12px 14px; display:flex; flex-direction:column; gap:10px; }
+  .msg { padding:9px 12px; border-radius:12px; max-width:92%; white-space:pre-wrap; word-wrap:break-word; }
+  .you { align-self:flex-end; background:rgba(59,130,246,.3); }
+  .stew { align-self:flex-start; background:var(--card); }
+  .act { align-self:stretch; background:rgba(255,255,255,.03); border:1px solid var(--line); border-radius:10px; padding:8px 10px; font-size:12.5px; }
+  .row { display:flex; gap:7px; align-items:baseline; color:var(--dim); }
+  .row.run { color:var(--ink); }
+  .row .d { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11.5px; color:var(--dim); margin-left:20px; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .foot { color:var(--dim); font-size:11.5px; margin-top:4px; font-variant-numeric:tabular-nums; }
+  .spin { width:10px; height:10px; border:2px solid var(--dim); border-top-color:transparent; border-radius:50%; display:inline-block; animation:s 0.8s linear infinite; }
+  @keyframes s { to { transform:rotate(360deg); } }
+  .thinking { font-style:italic; color:var(--dim); font-size:12px; white-space:pre-wrap; margin:4px 0 0 20px; display:none; }
+  footer { border-top:1px solid var(--line); padding:10px; display:flex; gap:8px; align-items:flex-end; }
+  textarea { flex:1; resize:none; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:9px 10px; font:inherit; min-height:40px; max-height:140px; }
+  .mic { width:46px; height:46px; border-radius:50%; border:0; background:var(--accent); color:#fff; font-size:18px; cursor:pointer; flex:none; }
+  .mic.on { background:var(--err); animation:p 1.2s ease-in-out infinite; }
+  @keyframes p { 50% { box-shadow:0 0 0 8px rgba(239,68,68,.25); } }
+  .send { height:40px; border-radius:10px; border:0; background:var(--card); color:var(--ink); padding:0 12px; cursor:pointer; }
+  #settings { display:none; padding:12px 14px; border-bottom:1px solid var(--line); background:var(--card); font-size:13px; }
+  #settings label { display:block; margin:8px 0 4px; color:var(--dim); }
+  #settings input, #settings select { width:100%; background:var(--bg); color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:7px 8px; font:inherit; }
+  #settings .line { display:flex; gap:8px; align-items:center; margin-top:8px; }
+  #settings button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:7px 12px; cursor:pointer; }
+  #nimStatus { color:var(--dim); font-size:12px; margin-top:6px; }
+  .hint { color:var(--dim); font-size:12px; text-align:center; padding:6px 0 0; }
+</style>
+</head>
+<body>
+<header><b>Steward</b><span id="via" style="color:var(--dim);font-size:12px"></span><button id="openMain">Open app</button><button id="gear">Settings</button></header>
+<div id="settings">
+  <div><b>Voice on NVIDIA hardware</b></div>
+  <div style="color:var(--dim);margin-top:4px">If you run NVIDIA speech (Riva / NIM) on a computer with an NVIDIA graphics card, put its address here. Steward will listen and speak through it. Leave it empty to use your Steward voice account.</div>
+  <label for="nimUrl">NVIDIA speech server</label>
+  <input id="nimUrl" placeholder="http://192.168.1.50:9000">
+  <label for="nimVoice">NVIDIA voice</label>
+  <select id="nimVoice"><option value="">Default</option></select>
+  <div class="line"><button id="nimTest">Test</button><button id="save">Save</button></div>
+  <div id="nimStatus"></div>
+  <div class="line"><input type="checkbox" id="speak" style="width:auto"><span>Speak his replies out loud</span></div>
+</div>
+<div id="log"></div>
+<footer>
+  <button class="mic" id="mic" title="Hold to talk (or click to start, click to stop)">🎙</button>
+  <textarea id="q" rows="1" placeholder="Ask Steward… (Enter to send)"></textarea>
+  <button class="send" id="send">Send</button>
+</footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const log = $("log");
+let S = {}, recording = null, busy = false, audioEl = null;
+
+function add(cls, text) { const d = document.createElement("div"); d.className = "msg " + cls; d.textContent = text; log.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
+function fmt(s) { s = Math.max(0, Math.round(s)); return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s"; }
+function tok(n) { return n < 1000 ? String(n) : n < 10000 ? (n / 1000).toFixed(1) + "k" : Math.round(n / 1000) + "k"; }
+
+// ---------- live activity, like Claude: "Thinking 6s", "Running a command 1m 10s" ----------
+let act = null;
+function startActivity() {
+  const box = document.createElement("div"); box.className = "act";
+  box.innerHTML = '<div class="rows"></div><div class="thinking"></div><div class="foot"></div>';
+  log.appendChild(box);
+  act = { box, steps: {}, t0: Date.now(), usage: null, timer: setInterval(drawActivity, 1000) };
+  drawActivity();
+}
+function drawActivity() {
+  if (!act) return;
+  const rows = act.box.querySelector(".rows"); rows.innerHTML = "";
+  const list = Object.values(act.steps);
+  if (!list.length) { const r = document.createElement("div"); r.className = "row run"; r.innerHTML = '<span class="spin"></span><span></span>'; r.lastChild.textContent = "Thinking " + fmt((Date.now() - act.t0) / 1000); rows.appendChild(r); }
+  for (const st of list.slice(-8)) {
+    const r = document.createElement("div"); r.className = "row" + (st.state === "run" ? " run" : "");
+    const secs = st.ms != null ? st.ms / 1000 : (Date.now() - st.start) / 1000;
+    const label = st.label === "Thought" ? "Thought for " + fmt(secs) : st.label + " " + fmt(secs);
+    r.innerHTML = (st.state === "run" ? '<span class="spin"></span>' : st.state === "err" ? '<span style="color:var(--err)">✕</span>' : '<span style="color:var(--ok)">✓</span>') + "<span></span>";
+    r.lastChild.textContent = label;
+    rows.appendChild(r);
+    if (st.detail) { const d = document.createElement("span"); d.className = "d"; d.textContent = st.detail; rows.appendChild(d); }
+  }
+  const f = act.box.querySelector(".foot");
+  f.textContent = "⏱ " + fmt((Date.now() - act.t0) / 1000) + (act.usage ? " · " + tok(act.usage.in + act.usage.out) + " tokens" : "");
+  log.scrollTop = log.scrollHeight;
+}
+function endActivity() { if (!act) return; clearInterval(act.timer); for (const st of Object.values(act.steps)) if (st.state === "run") { st.state = "ok"; st.ms = Date.now() - st.start; } drawActivity(); act = null; }
+window.steward.onEvent((ev) => {
+  if (!act) return;
+  if (ev.t === "step") { const cur = act.steps[ev.id]; if (cur) Object.assign(cur, { label: ev.s, state: ev.state, ms: ev.ms != null ? ev.ms : cur.ms, detail: ev.detail || cur.detail }); else act.steps[ev.id] = { label: ev.s, detail: ev.detail || "", state: ev.state, start: Date.now(), ms: ev.ms }; drawActivity(); }
+  if (ev.t === "usage") { act.usage = ev; drawActivity(); }
+  if (ev.t === "think") { const t = act.box.querySelector(".thinking"); t.style.display = "block"; t.textContent = (t.textContent + ev.d).slice(-1200); }
+  if (ev.t === "text") { if (!act.reply) act.reply = add("stew", ""); act.reply.textContent += ev.d; log.scrollTop = log.scrollHeight; }
+  if (ev.t === "reset" && act.reply) act.reply.textContent = "";
+});
+
+// ---------- asking ----------
+async function ask(q) {
+  q = (q || "").trim(); if (!q || busy) return;
+  busy = true; $("q").value = "";
+  add("you", q);
+  startActivity();
+  const holder = act;
+  const r = await window.steward.ask(q, "desktop");
+  endActivity();
+  busy = false;
+  if (!r.ok) { add("stew", r.error === "signin" ? "Please sign in first: click “Open app” and sign in to Steward there." : r.error); return; }
+  if (holder.reply) holder.reply.textContent = r.reply; else add("stew", r.reply);
+  if (S.speakReplies) speak(r.reply);
+}
+async function speak(text) {
+  const a = await window.steward.speak(text.split("**Your files**")[0]);
+  if (!a.ok) return;
+  if (audioEl) audioEl.pause();
+  audioEl = new Audio("data:" + a.type + ";base64," + a.audio); audioEl.play().catch(() => {});
+}
+
+// ---------- listening: record, turn into 16 kHz mono WAV (what NVIDIA Riva expects), transcribe ----------
+async function startRec() {
+  if (recording) return;
+  if (audioEl) audioEl.pause();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    const ctx = new AudioContext(); const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1); const chunks = [];
+    proc.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(proc); proc.connect(ctx.destination);
+    recording = { stream, ctx, proc, chunks, rate: ctx.sampleRate };
+    $("mic").classList.add("on"); $("q").placeholder = "Listening… click the mic again when you're done";
+  } catch (e) { add("stew", "I can't use the microphone. Allow Steward under System Settings → Privacy & Security → Microphone, then try again."); }
+}
+async function stopRec() {
+  const r = recording; if (!r) return; recording = null;
+  $("mic").classList.remove("on"); $("q").placeholder = "Ask Steward… (Enter to send)";
+  r.proc.disconnect(); r.stream.getTracks().forEach((t) => t.stop()); await r.ctx.close();
+  const len = r.chunks.reduce((n, c) => n + c.length, 0); if (len < r.rate * 0.3) return;
+  const all = new Float32Array(len); let o = 0; for (const c of r.chunks) { all.set(c, o); o += c.length; }
+  const wav = toWav16k(all, r.rate);
+  const note = add("stew", "…"); note.style.opacity = ".6";
+  const t = await window.steward.transcribe(wav, navigator.language || "en-US");
+  note.remove();
+  if (!t.ok) { add("stew", t.error === "signin" ? "Please sign in first: click “Open app” and sign in to Steward there." : t.error); return; }
+  $("via").textContent = t.via === "NVIDIA" ? "voice: NVIDIA" : "";
+  if (t.text) ask(t.text); else add("stew", "I didn't catch anything. Try again?");
+}
+function toWav16k(data, rate) {
+  const ratio = rate / 16000, n = Math.floor(data.length / ratio), pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, data[Math.floor(i * ratio)])); pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
+  const buf = new ArrayBuffer(44 + pcm.length * 2), v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); w(8, "WAVE"); w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  let bin = ""; const bytes = new Uint8Array(buf); for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// ---------- settings ----------
+async function loadS() {
+  S = await window.steward.settings();
+  $("nimUrl").value = S.nimUrl || ""; $("speak").checked = S.speakReplies !== false;
+  if (S.nimVoice) { const o = document.createElement("option"); o.value = o.textContent = S.nimVoice; $("nimVoice").appendChild(o); $("nimVoice").value = S.nimVoice; }
+  $("via").textContent = S.nimUrl ? "voice: NVIDIA" : "";
+}
+$("gear").onclick = () => { const s = $("settings"); s.style.display = s.style.display === "block" ? "none" : "block"; };
+$("nimTest").onclick = async () => {
+  const url = $("nimUrl").value.trim(); if (!url) { $("nimStatus").textContent = "Enter the server address first."; return; }
+  $("nimStatus").textContent = "Checking…";
+  const r = await window.steward.nimCheck(url);
+  if (!r.ok) { $("nimStatus").textContent = r.error || ("Not ready (" + r.status + ")"); return; }
+  $("nimStatus").textContent = "Ready. " + (r.voices.length ? r.voices.length + " voices found." : "");
+  const sel = $("nimVoice"); const keep = sel.value; sel.innerHTML = '<option value="">Default</option>';
+  for (const v of r.voices) { const o = document.createElement("option"); o.value = o.textContent = v; sel.appendChild(o); }
+  sel.value = keep;
+};
+$("save").onclick = async () => { S = await window.steward.saveSettings({ nimUrl: $("nimUrl").value.trim(), nimVoice: $("nimVoice").value, speakReplies: $("speak").checked }); $("nimStatus").textContent = "Saved."; $("via").textContent = S.nimUrl ? "voice: NVIDIA" : ""; };
+$("speak").onchange = () => window.steward.saveSettings({ speakReplies: $("speak").checked }).then((s) => (S = s));
+
+// ---------- controls ----------
+$("mic").onclick = () => (recording ? stopRec() : startRec());
+$("send").onclick = () => ask($("q").value);
+$("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask($("q").value); } if (e.key === "Escape") window.close(); });
+$("openMain").onclick = () => window.steward.openMain();
+let greet = null;
+function hello() { window.steward.signedIn().then((ok) => { const t = ok ? "Hello. Ask me anything, or click the mic and talk. Press " + (navigator.platform.includes("Mac") ? "⌘⇧Space" : "Ctrl+Shift+Space") + " from anywhere to bring me up." : "Welcome. Click “Open app” and sign in to Steward once; then I'm here on " + (navigator.platform.includes("Mac") ? "⌘⇧Space" : "Ctrl+Shift+Space") + "."; if (!greet) greet = add("stew", t); else greet.textContent = t; }); }
+window.steward.onOpen(() => { $("q").focus(); hello(); });
+loadS(); hello();
+</script>
+</body>
+</html>
